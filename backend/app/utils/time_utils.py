@@ -45,6 +45,39 @@ def market_close_time() -> time:
     return parse_hhmm(settings.MARKET_CLOSE_TIME)
 
 
+# ── Special (muhurat) sessions ───────────────────────────────────────
+# A date the Indian exchanges open for a SHORT window on a day they would
+# otherwise be shut — Diwali muhurat trading falls on a Sunday. Every
+# market-hours gate short-circuits on `is_weekend()` before it looks at any
+# calendar, so without an override the session is rejected outright.
+#
+# The window REPLACES the normal hours for that date: inside it the Indian
+# segments are open, outside it they are closed, whatever the weekday or the
+# usual bell would say. Forex (24×5) and crypto (24×7) are untouched.
+MUHURAT_SESSIONS: dict[date, tuple[time, time]] = {
+    # Diwali Muhurat 2026 — Sunday. Close extended 15:30 → 15:40 by the
+    # operator on the day itself.
+    date(2026, 11, 8): (time(14, 20), time(15, 40)),
+}
+
+
+def muhurat_window(d: date) -> tuple[time, time] | None:
+    """The special session on `d`, or None for an ordinary date."""
+    return MUHURAT_SESSIONS.get(d)
+
+
+def is_muhurat_open(at: datetime | None = None) -> bool:
+    """True while a special session is RUNNING. False both outside the
+    window and on every ordinary day — callers must check
+    `muhurat_window()` first to tell "closed because the session hasn't
+    started" from "no session today"."""
+    now = at or now_ist()
+    w = MUHURAT_SESSIONS.get(now.date())
+    if w is None:
+        return False
+    return w[0] <= now.time() <= w[1]
+
+
 def is_weekend(d: date) -> bool:
     return d.weekday() >= 5  # Sat=5, Sun=6
 

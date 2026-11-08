@@ -57,6 +57,33 @@ function _mcxSessionEndMinutes(date: Date): number {
 }
 
 /** IST day-of-week (0 = Sun, 6 = Sat). */
+/**
+ * Special (muhurat) sessions — mirror of MUHURAT_SESSIONS in
+ * backend/app/utils/time_utils.py. Minutes since IST midnight.
+ *
+ * The window REPLACES the day's normal hours for the Indian segments: a
+ * Sunday the exchanges open for ninety minutes. Both copies have to be
+ * edited together; the backend is the one that decides, this one only keeps
+ * the buy / sell / exit buttons from saying "Market is closed" over a live
+ * session.
+ */
+const MUHURAT_SESSIONS: Record<string, { open: number; close: number }> = {
+  // Diwali Muhurat 2026 — Sunday 14:20–15:40 IST (close extended on the day).
+  "2026-11-08": { open: 14 * 60 + 20, close: 15 * 60 + 40 },
+};
+
+/** The IST calendar date as "YYYY-MM-DD", whatever the device's timezone. */
+function _istDateKey(date: Date): string {
+  const p = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+  const g = (t: string) => p.find((x) => x.type === t)?.value ?? "";
+  return `${g("year")}-${g("month")}-${g("day")}`;
+}
+
 function _istDay(date: Date): number {
   // `getDay()` on a UTC date returns UTC weekday — for IST we shift the
   // epoch forward by 5h30m, then read it back as a UTC weekday. Avoids
@@ -132,6 +159,12 @@ export function isInstrumentMarketOpen(
     // Mon–Thu: open except the 17:00–18:00 ET daily maintenance break.
     return !(etMin >= CLOSE && etMin < REOPEN);
   }
+
+  // A special session decides the day for every Indian segment — checked
+  // before the MCX / NSE branches below, which would both call a Sunday
+  // closed. Crypto and forex have already returned above.
+  const _mu = MUHURAT_SESSIONS[_istDateKey(now)];
+  if (_mu) return min >= _mu.open && min <= _mu.close;
 
   // MCX commodities: Mon-Fri 09:00 IST to the evening trade-end (sessions
   // merged). That end tracks US daylight saving — 23:30 IST while US DST is

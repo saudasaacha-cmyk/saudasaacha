@@ -316,6 +316,17 @@ async def _enforce_for_user(
     def _segment_closed(seg: str | None) -> bool:
         if not seg:
             return False
+        # A special (muhurat) session decides the day for the Indian
+        # segments: SL / TP / stop-out must fire inside it, and must not
+        # fire outside it. Before the weekend short-circuit, which would
+        # otherwise call the whole Sunday closed.
+        from app.utils.time_utils import muhurat_window as _mu_win, now_ist as _mu_now
+
+        if seg.upper().startswith(("NSE", "BSE", "MCX", "NFO", "BFO")):
+            _now_mu = _mu_now()
+            _mu = _mu_win(_now_mu.date())
+            if _mu is not None:
+                return not (_mu[0] <= _now_mu.time() <= _mu[1])
         if is_weekend_now:
             # Indian exchanges + MCX are closed Sat/Sun. is_after_close
             # only handles weekday close-of-day, so OR with a prefix

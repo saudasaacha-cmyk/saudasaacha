@@ -32,6 +32,7 @@ from app.services.instrument_service import infer_instrument_type_from_symbol
 from app.utils.decimal_utils import to_decimal
 from app.utils.time_utils import (
     is_weekend,
+    muhurat_window,
     is_within_open_grace,
     market_open_time_for_segment,
     now_ist,
@@ -1282,10 +1283,26 @@ async def validate(
             if wd == 5 or (wd == 6 and ist.hour < 4):
                 raise MarketClosedError("Forex market is closed for the weekend.")
         else:
-            if is_weekend(ist.date()):
+            # A special (muhurat) session REPLACES the day's normal hours:
+            # inside the window the Indian segments are open, outside it they
+            # are closed — whatever the weekday, the holiday table or the
+            # usual bell would say. Checked first because every gate below
+            # short-circuits on the weekend.
+            _mu = muhurat_window(ist.date())
+            if _mu is not None:
+                if not (_mu[0] <= ist.time() <= _mu[1]):
+                    raise MarketClosedError(
+                        f"Special session today is "
+                        f"{_mu[0].strftime('%H:%M')}–{_mu[1].strftime('%H:%M')} IST. "
+                        f"Place AMO instead."
+                    )
+            elif is_weekend(ist.date()):
                 raise MarketClosedError("Market is closed (weekend). Place AMO instead.")
-            # holiday lookup (only Indian exchanges)
-            h = await TradingHoliday.find_one(
+            # holiday lookup (only Indian exchanges) — skipped on a muhurat
+            # day, whose window already decided the question. The exchange
+            # calendar marks that date a holiday, which is exactly why the
+            # override exists.
+            h = None if _mu is not None else await TradingHoliday.find_one(
                 TradingHoliday.holiday_date == ist.date(),
                 TradingHoliday.exchange == instrument.exchange,
             )
@@ -1331,8 +1348,14 @@ async def validate(
             # it has always had. That fallback is the safe direction: without
             # it an unrecognised segment would resolve to no gate at all and
             # accept orders around the clock.
-            open_t = market_open_time_for_segment(seg_upper)
-            close_t = order_entry_close_for_segment(seg_upper, ist)
+            open_t, close_t = (
+                _mu
+                if _mu is not None
+                else (
+                    market_open_time_for_segment(seg_upper),
+                    order_entry_close_for_segment(seg_upper, ist),
+                )
+            )
             if open_t is None or close_t is None:
                 open_t = parse_hhmm(cfg.MARKET_OPEN_TIME)
                 close_t = parse_hhmm(cfg.MARKET_CLOSE_TIME)

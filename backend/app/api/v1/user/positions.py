@@ -97,11 +97,18 @@ def _is_segment_market_open_now(segment_type: str | None) -> bool:
     """
     from datetime import datetime as _dt
 
-    from app.utils.time_utils import now_ist
+    from app.utils.time_utils import muhurat_window, now_ist
 
     seg = (segment_type or "").upper()
     if "CRYPTO" in seg:
         return True
+    # A special (muhurat) session replaces the day's hours for the Indian
+    # segments — a user must be able to EXIT inside it, which is the whole
+    # reason the window exists. Forex / crypto fall through unchanged.
+    if seg.startswith(("NSE", "BSE", "MCX", "NFO", "BFO")):
+        _mu = muhurat_window(now_ist().date())
+        if _mu is not None:
+            return _mu[0] <= now_ist().time() <= _mu[1]
     if (
         seg == "FOREX"
         or seg == "STOCKS"

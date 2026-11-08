@@ -901,6 +901,15 @@ async def trigger_pending_orders() -> int:
     def _order_segment_closed(seg: str | None) -> bool:
         if not seg:
             return False
+        # Same override as the other gates: inside a special session the
+        # Indian segments are open and parked LIMIT / SL-M orders must fire;
+        # outside it they must not, even though the clock says afternoon.
+        from app.utils.time_utils import muhurat_window as _mu_win
+
+        if seg.upper().startswith(("NSE", "BSE", "MCX", "NFO", "BFO")):
+            _mu = _mu_win(_now_pend.date())
+            if _mu is not None:
+                return not (_mu[0] <= _now_pend.time() <= _mu[1])
         if _is_weekend_pend and seg.upper().startswith(("NSE", "BSE", "MCX", "NFO", "BFO")):
             return True
         # Out of session = past close (15:30→midnight) OR before open
