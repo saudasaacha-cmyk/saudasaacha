@@ -3573,6 +3573,60 @@ class ZerodhaService:
     # cadence again.
     _SELF_HEAL_MAX_INTERVAL_SEC = 300
 
+    # Half-open-socket detection for the self-heal loop. `account_healthy`
+    # already measures tick age, but only the FAILOVER loop consults it, and
+    # with a single configured account it answers True for exactly this case
+    # ("quiet everywhere → connected == healthy") — so nothing was watching.
+    # 18-Nov-2026: Kite stopped sending at ~23:18 IST with MCX open until
+    # 23:55, `connected` stayed True, and the socket itself only noticed at
+    # 23:38 ("no close frame received or sent"). 20 minutes of frozen MCX
+    # prices, and a NATURALGAS order rejected STALE_FEED in the middle of it.
+    _SILENCE_HEAL_SEC = 90.0
+    # After forcing a reconnect for silence, give ticks time to resume before
+    # judging silence again. The tick clock is still old the instant we
+    # reconnect, so without this grace the next loop tick would heal again,
+    # and again — the reconnect storm this change otherwise exists to stop.
+    _SILENCE_HEAL_GRACE_SEC = 240.0
+    _last_silence_heal_at: float = 0.0
+
+    def _account_socket_state(self, api_key: str) -> tuple[bool, bool]:
+        """`(connected, connecting)` across the pool entries owned by
+        `api_key`. Separate from `account_healthy` on purpose: that answers
+        "is this feed good enough to route to", this answers "is a socket
+        already up or on its way up", which is what decides whether spawning
+        another one would be a duplicate.
+        """
+        if not api_key:
+            return (False, False)
+        with self._ticker_lock:
+            mine = [e for e in self._tickers if e.get("api_key") == api_key]
+            return (
+                any(bool(e.get("connected")) for e in mine),
+                any(bool(e.get("connecting")) for e in mine),
+            )
+
+    def _feed_silent_too_long(self) -> bool:
+        """True when the trading window is open but NOTHING has ticked on any
+        account for `_SILENCE_HEAL_SEC` — the half-open socket.
+
+        Measured against the FRESHEST account, so one dead account among
+        several does not trip it; routing around that is failover's job, not
+        self-heal's. Generous on purpose: a false positive costs a pool
+        rebuild plus a ~1200-token resubscribe, and the gap while that runs is
+        what the UI shows as a price flicker.
+        """
+        if not self._feed_expected_now():
+            return False
+        now = time.monotonic()
+        if now - self._last_silence_heal_at < self._SILENCE_HEAL_GRACE_SEC:
+            return False
+        ages = [now - t for t in self._last_tick_at_by_api_key.values()]
+        if not ages:
+            # Never ticked in this process: the boot / subscribe path owns
+            # that case, and healing here would fight it every loop tick.
+            return False
+        return min(ages) >= self._SILENCE_HEAL_SEC
+
     async def ws_self_heal_loop(self, interval_sec: float = 30.0) -> None:
         """Background task — periodically nudge a stuck WebSocket back
         online. Skipped when:
@@ -3678,13 +3732,29 @@ class ZerodhaService:
                     # Account A already alive (A's OWN socket, not just "any" —
                     # with a healthy B, `any connected` would mask a dead A and
                     # A would never self-heal)? Then nothing more to do.
-                    with self._ticker_lock:
-                        a_connected = any(
-                            e.get("api_key") == s.apiKey and e.get("connected")
-                            for e in self._tickers
-                        )
-                    if a_connected:
+                    a_connected, a_connecting = self._account_socket_state(s.apiKey)
+                    # A connect already in flight — NEVER stack a second one on
+                    # it. Account B's check above has always read `connected or
+                    # connecting`; A's read `connected` alone, so every tick
+                    # that landed mid-connect fired ANOTHER connect_ws(force).
+                    # Each one rebuilds the pool and re-subscribes ~1200 tokens,
+                    # and the gap while it does is exactly the price flicker the
+                    # operator reports: 18-Nov-2026 logged 4 connects in one
+                    # minute off a single manual reconnect, and 12 opens against
+                    # 2 closes for the day.
+                    if a_connecting and not a_connected:
                         continue
+                    if a_connected:
+                        if not self._feed_silent_too_long():
+                            continue
+                        # Connected but the feed has gone quiet mid-session —
+                        # half-open socket. Fall through to the force-reconnect
+                        # below instead of trusting the flag.
+                        self._last_silence_heal_at = time.monotonic()
+                        logger.warning(
+                            "zerodha_ws_self_heal_silent_socket_forcing_reconnect",
+                            extra={"silent_threshold_sec": self._SILENCE_HEAL_SEC},
+                        )
                     # Token nominally valid but WS dead. REST-probe before
                     # spawning yet another KiteTicker — if Kite has secretly
                     # invalidated the token (duplicate login from another
