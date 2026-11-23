@@ -250,6 +250,39 @@ async def dead_tokens(rows) -> set[str]:
     return out
 
 
+# Exchanges whose catalogs decide life and death below. Equities never match
+# `parse_symbol_expiry`, so a missing NSE/BSE dump costs nothing here.
+_JUDGED_EXCHANGES = ("MCX", "NFO", "BFO")
+
+
+async def _warm_catalogs() -> None:
+    """Pull the Kite dumps onto THIS worker before we judge anything by them.
+
+    `catalog_index` reads `zerodha._instruments_cache`, which is per-PROCESS.
+    Only `_zerodha_boot` ever filled it, while the sweep runs on whichever
+    worker won `leader:expiry_cleanup` — not necessarily one that booted a
+    catalog. In production the sweep worker had NEVER warmed one, so `warm`
+    came back empty, the delisted branch was skipped on EVERY hourly run, and
+    a contract Kite had already dropped (CRUDEOIL26NOVFUT, delisted ~19 Nov)
+    stayed `is_active` with a frozen last price in everyone's favourites.
+
+    `fetch_instruments` is Redis-mirrored, locked and cooldown-guarded, so
+    this is a cache read per exchange per hour. A failure leaves that exchange
+    cold, which is the safe direction: no catalog, no verdict.
+    """
+    try:
+        from app.services.zerodha_service import zerodha
+    except Exception:  # noqa: BLE001
+        return
+    for ex in _JUDGED_EXCHANGES:
+        try:
+            await zerodha.fetch_instruments(ex)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "expiry_cleanup_catalog_warm_failed", extra={"exchange": ex}
+            )
+
+
 async def cleanup_expired_once() -> dict[str, int]:
     """Single sweep. Returns counts so the caller can log what changed.
 
@@ -266,6 +299,7 @@ async def cleanup_expired_once() -> dict[str, int]:
             still reference these tokens.
     """
     today = _ist_today_date()
+    await _warm_catalogs()
     idx, warm = await catalog_index(force=True)
 
     # A) Instruments that already carry a real expiry date.
@@ -309,6 +343,49 @@ async def cleanup_expired_once() -> dict[str, int]:
             expired.append(inst)
             seen_ids.add(inst.id)
 
+    # B1) Correct a stored expiry that DISAGREES with the catalog. The Kite
+    #     row carries the EXACT date; ours is often the month-end guess a seed
+    #     or a symbol parse left behind (GOLD26DECFUT said 31 Dec, Kite says
+    #     4 Dec — 110 MCX rows were wrong in production). Rule A tests
+    #     `expiry < today`, so an inflated date keeps a dead contract
+    #     tradeable for days and fires the expiry-day margin rule late.
+    #     Only for exchanges whose catalog is warm, and only when the catalog
+    #     names a date — a cold feed can never rewrite an expiry. A token the
+    #     catalog does not list at all is left to B2's delisted test.
+    corrected = 0
+    if warm:
+        stored_expiry_fno = await Instrument.find(
+            {
+                "is_active": True,
+                "expiry": {"$ne": None},
+                "instrument_type": {"$in": ["FUT", "CE", "PE"]},
+            }
+        ).to_list()
+        for inst in stored_expiry_fno:
+            tok = str(inst.token or "")
+            if str(inst.exchange or "").upper() not in warm or tok not in idx:
+                continue
+            real = idx[tok]
+            if real is None:
+                continue
+            stored = inst.expiry
+            if isinstance(stored, datetime):
+                stored = stored.date()
+            if stored == real:
+                continue
+            try:
+                inst.expiry = real
+                await inst.save()
+                corrected += 1
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "expiry_cleanup_correct_failed", extra={"symbol": inst.symbol}
+                )
+                continue
+            if real < today and inst.id not in seen_ids:
+                expired.append(inst)
+                seen_ids.add(inst.id)
+
     # B2) Delisted derivatives — rows whose stored `expiry` still looks future
     #     (typically a month-end guess) but that Kite no longer lists at all.
     #     This is what finally kills a mid-month MCX contract (CRUDEOIL July
@@ -350,6 +427,7 @@ async def cleanup_expired_once() -> dict[str, int]:
             "unsubscribed": 0,
             "positions_settled": 0,
             "expiry_backfilled": backfilled,
+            "expiry_corrected": corrected,
             "delisted": 0,
         }
 
@@ -437,6 +515,7 @@ async def cleanup_expired_once() -> dict[str, int]:
             "tokens_unsubscribed": unsubbed,
             "positions_settled": settled,
             "expiry_backfilled": backfilled,
+            "expiry_corrected": corrected,
             "delisted": delisted,
             "cutoff_date": str(today),
         },
@@ -447,6 +526,7 @@ async def cleanup_expired_once() -> dict[str, int]:
         "unsubscribed": unsubbed,
         "positions_settled": settled,
         "expiry_backfilled": backfilled,
+            "expiry_corrected": corrected,
         "delisted": delisted,
     }
 
