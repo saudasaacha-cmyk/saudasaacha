@@ -952,6 +952,11 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # metadata need the in-process cache cluster-wide). The live WS POOL
     # connect + WS self-heal are leader-only (see `_feed_leader_main`).
     # Infoway auto-start likewise moved into the feed leader factory.
+    # A cold worker serves stale prices and skips the expiry sweep's catalog
+    # checks, so keep retrying for a full day rather than giving up at boot.
+    catalog_warm_attempts = 1440
+    catalog_warm_retry_sec = 60.0
+
     async def _zerodha_boot():
         try:
             from app.services.zerodha_service import zerodha as _zerodha
@@ -964,7 +969,6 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             except RuntimeError:
                 pass
 
-            z_status = await _zerodha.get_status()
             # Warm the instrument CATALOG whenever Kite is CONFIGURED — the
             # catalog is a REST fetch (uses the access token), INDEPENDENT of
             # the WS. The previous `isConnected` (WS) gate starved the catalog
@@ -972,14 +976,51 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             # SEARCH returned EMPTY on 3 of 4 workers. Gate on `isConfigured`
             # so every worker warms its own search cache; `fetch_instruments`
             # already fails gracefully if the token is missing/expired.
-            if not z_status.get("isConfigured"):
-                return
-            for ex in ("NSE", "NFO", "MCX"):
-                try:
-                    instruments = await _zerodha.fetch_instruments(ex)
-                    logger.info("zerodha_cache_warmed", extra={"exchange": ex, "count": len(instruments)})
-                except Exception:
-                    logger.warning(f"zerodha_cache_warm_{ex}_failed")
+            # KEEP RETRYING until every exchange is actually warm. This used
+            # to be one shot: a worker that booted while Kite was
+            # unconfigured / the token was mid-rotation returned here and
+            # stayed catalog-less FOREVER, because nothing ever warmed it
+            # again. A cold worker cannot resolve token -> symbol, so
+            # `_zerodha_overlay` skips its REST fallback and serves the stale
+            # in-memory quote slot as if it were live — on 2026-11-23, 19 of
+            # 40 calls to /instruments/{token}/quote for GOLD26DECFUT came
+            # back with FRIDAY's close (121778) instead of 124462, and the
+            # price visibly flickered between the two in every watchlist.
+            # The same cold worker is why the hourly expiry sweep reported
+            # `delisted: 0` for days (see expiry_cleanup._warm_catalogs).
+            #
+            # `fetch_instruments` is Redis-mirrored and cooldown-guarded, so a
+            # retry is a cache read, not a Kite round-trip.
+            want = ("NSE", "NFO", "MCX", "BFO")
+            for attempt in range(catalog_warm_attempts):
+                if attempt:
+                    await asyncio.sleep(catalog_warm_retry_sec)
+                if not (await _zerodha.get_status()).get("isConfigured"):
+                    continue
+                cold = [
+                    ex for ex in want
+                    if len(_zerodha._instruments_cache.get(ex) or []) < 100
+                ]
+                if not cold:
+                    break
+                for ex in cold:
+                    try:
+                        instruments = await _zerodha.fetch_instruments(ex)
+                        logger.info(
+                            "zerodha_cache_warmed",
+                            extra={"exchange": ex, "count": len(instruments),
+                                   "attempt": attempt + 1},
+                        )
+                    except Exception:
+                        logger.warning(f"zerodha_cache_warm_{ex}_failed")
+            still_cold = [
+                ex for ex in want
+                if len(_zerodha._instruments_cache.get(ex) or []) < 100
+            ]
+            if still_cold:
+                logger.error(
+                    "zerodha_cache_still_cold", extra={"exchanges": still_cold}
+                )
         except Exception:
             logger.exception("zerodha_startup_init_failed")
 
