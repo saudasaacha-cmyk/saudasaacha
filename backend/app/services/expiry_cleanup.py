@@ -21,6 +21,7 @@ import re
 from datetime import date, datetime, timedelta, timezone
 
 from app.models.instrument import Instrument
+from app.models.netting import NettingScriptOverride
 from app.models.watchlist import WatchlistItem
 
 logger = logging.getLogger(__name__)
@@ -505,6 +506,38 @@ async def cleanup_expired_once() -> dict[str, int]:
                 "expiry_cleanup_instrument_save_failed", extra={"token": inst.token}
             )
 
+    # 4) Drop per-contract script overrides naming these symbols. The sweep
+    #    already clears a dead contract out of every watchlist; an override
+    #    row naming that same contract is the same kind of leftover, and
+    #    nothing else ever removes one — the only delete paths are the admin
+    #    UI's trash icon and "Clear all shown". Left alone they accumulate a
+    #    row per contract per month, each of them inert (an expired
+    #    instrument is `is_active=False`, so order_service rejects it long
+    #    before any setting is consulted) but indistinguishable in the table
+    #    from the live rows beside them.
+    #
+    #    EXACT contract names only. A pattern row (`GOLDFUT`, `NIFTYCE`) is
+    #    what an admin sets once and expects to keep matching whatever the
+    #    front month is; deleting one would silently wipe live configuration,
+    #    a far worse bug than the clutter this clears. It cannot be hit here:
+    #    a pattern carries no expiry, so it never equals a real contract
+    #    symbol. That property is what this rests on, and what the test pins.
+    script_rows_removed = 0
+    if expired_symbols:
+        try:
+            res = await NettingScriptOverride.find(
+                {"symbol": {"$in": [s.upper() for s in expired_symbols]}}
+            ).delete()
+            script_rows_removed = getattr(res, "deleted_count", 0) or 0
+            if script_rows_removed:
+                # Resolved settings are cached per (user, segment, symbol);
+                # without this the deleted row keeps resolving until the TTL.
+                from app.services.netting_service import _wipe_eff_cache_debounced
+
+                await _wipe_eff_cache_debounced()
+        except Exception:
+            logger.exception("expiry_cleanup_script_override_delete_failed")
+
     wl_removed += orphan_wl_removed
 
     logger.info(
@@ -512,6 +545,9 @@ async def cleanup_expired_once() -> dict[str, int]:
         extra={
             "instruments": len(expired),
             "watchlist_items_removed": wl_removed,
+            # Named, not just counted: this deletes configuration somebody
+            # typed, so the log has to say what went.
+            "script_overrides_removed": script_rows_removed,
             "tokens_unsubscribed": unsubbed,
             "positions_settled": settled,
             "expiry_backfilled": backfilled,
@@ -523,6 +559,7 @@ async def cleanup_expired_once() -> dict[str, int]:
     return {
         "instruments": len(expired),
         "watchlist_items": wl_removed,
+        "script_overrides": script_rows_removed,
         "unsubscribed": unsubbed,
         "positions_settled": settled,
         "expiry_backfilled": backfilled,
