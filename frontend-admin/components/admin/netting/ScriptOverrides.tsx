@@ -92,7 +92,13 @@ export function ScriptOverrides({ categoryId }: { categoryId: string }) {
         netting_segment: segName,
         page_size: 12,
       }),
-    enabled: pickerMode === "eq" && !!segName && newSymDebounced.trim().length >= 1,
+    // Runs for derivative segments as well, where it backs the "this expiry
+    // only" group below. The underlying picker can only ever produce
+    // `<UND>FUT`, which every expiry of that underlying matches; an admin who
+    // wants the Dec contract alone needs that contract's own symbol. The
+    // resolver already prefers an exact symbol over the pattern, so the two
+    // coexist: GOLDFUT as the baseline, GOLD26DECFUT overriding it.
+    enabled: !!segName && newSymDebounced.trim().length >= 1,
     staleTime: 30_000,
     placeholderData: (prev) => prev,
   });
@@ -117,6 +123,34 @@ export function ScriptOverrides({ categoryId }: { categoryId: string }) {
   });
 
   const [typeaheadOpen, setTypeaheadOpen] = useState(false);
+
+  // Real contracts for a derivative segment (GOLD26DECFUT, …) — the exact
+  // symbol, so ONE expiry can carry a value its siblings don't. Empty on EQ
+  // segments, where the plain list above already IS the instrument list.
+  const contractHits: any[] = pickerMode === "eq" ? [] : ((eqHits?.items as any[]) ?? []);
+  const GROUP_CLS =
+    "bg-muted/40 px-3 py-1 text-[10px] uppercase tracking-wide text-muted-foreground";
+  const contractGroup = contractHits.length > 0 && (
+    <>
+      <div className={GROUP_CLS}>This expiry only</div>
+      {contractHits.map((r) => (
+        <button
+          key={r.id}
+          type="button"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            setNewSym(r.symbol);
+            setPicked(true);
+            setTypeaheadOpen(false);
+          }}
+          className="flex w-full items-center justify-between px-3 py-2 text-left text-xs hover:bg-accent/50"
+        >
+          <span className="font-mono">{r.symbol}</span>
+          <span className="text-[10px] text-muted-foreground">this contract only</span>
+        </button>
+      ))}
+    </>
+  );
 
   function setEdit(id: string, key: string, val: any) {
     setEdits((prev) => ({ ...prev, [id]: { ...(prev[id] || {}), [key]: val } }));
@@ -357,12 +391,16 @@ export function ScriptOverrides({ categoryId }: { categoryId: string }) {
                       ))
                     )
                   ) : pickerMode === "fut" ? (
-                    (undHits ?? []).length === 0 ? (
+                    (undHits ?? []).length === 0 && contractHits.length === 0 ? (
                       <div className="px-3 py-3 text-[11px] text-muted-foreground">
-                        No matching underlyings.
+                        No matching underlyings or contracts.
                       </div>
                     ) : (
-                      (undHits as string[]).map((u) => (
+                      <>
+                      {(undHits ?? []).length > 0 && (
+                        <>
+                      <div className={GROUP_CLS}>Every expiry</div>
+                      {(undHits as string[]).map((u) => (
                         <button
                           key={u}
                           type="button"
@@ -380,16 +418,24 @@ export function ScriptOverrides({ categoryId }: { categoryId: string }) {
                             saves as <span className="font-mono">{u}FUT</span> — every expiry
                           </span>
                         </button>
-                      ))
+                      ))}
+                        </>
+                      )}
+                      {contractGroup}
+                      </>
                     )
                   ) : (
                     // OPT: render each underlying twice — once for CE, once for PE.
-                    (undHits ?? []).length === 0 ? (
+                    (undHits ?? []).length === 0 && contractHits.length === 0 ? (
                       <div className="px-3 py-3 text-[11px] text-muted-foreground">
-                        No matching underlyings.
+                        No matching underlyings or contracts.
                       </div>
                     ) : (
-                      (undHits as string[]).flatMap((u) => (
+                      <>
+                      {(undHits ?? []).length > 0 && (
+                        <>
+                      <div className={GROUP_CLS}>Every strike + expiry</div>
+                      {(undHits as string[]).flatMap((u) => (
                         (["CE", "PE"] as const).map((side) => (
                           <button
                             key={`${u}-${side}`}
@@ -410,7 +456,11 @@ export function ScriptOverrides({ categoryId }: { categoryId: string }) {
                             </span>
                           </button>
                         ))
-                      ))
+                      ))}
+                        </>
+                      )}
+                      {contractGroup}
+                      </>
                     )
                   )}
                 </div>
@@ -477,7 +527,26 @@ export function ScriptOverrides({ categoryId }: { categoryId: string }) {
                   <tr key={s.id} className="hover:bg-muted/30">
                     <td className="sticky left-0 z-0 whitespace-nowrap bg-card px-3 py-2">
                       <div className="font-mono text-[11px]">{s.symbol}</div>
-                      <div className="text-[10px] text-muted-foreground">{s.segment_name}</div>
+                      <div className="text-[10px] text-muted-foreground">
+                        {s.segment_name}
+                        {/* Which tier owns this row. A super-admin is shown
+                            EVERY tier's rows with no dedup, so the same
+                            (segment, symbol) legitimately appears more than
+                            once and nothing but the scope tells them apart —
+                            editing the wrong one silently retunes somebody
+                            else's pool. */}
+                        {s.scope_broker_id ? (
+                          <span className="ml-1 rounded bg-amber-500/15 px-1 text-amber-400">
+                            broker
+                          </span>
+                        ) : s.scope_admin_id ? (
+                          <span className="ml-1 rounded bg-amber-500/15 px-1 text-amber-400">
+                            admin
+                          </span>
+                        ) : (
+                          <span className="ml-1 rounded bg-muted px-1">platform</span>
+                        )}
+                      </div>
                     </td>
                     {fields.map((f) => (
                       <td key={f.key} className="px-1 py-1">
