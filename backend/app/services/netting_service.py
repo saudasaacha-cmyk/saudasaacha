@@ -2356,6 +2356,14 @@ def _to_legacy_dict(
         "otm_max_each_lot": float(pick("maxLots", 0.0) or 0.0) if lot_applies else 0.0,
         "expiry_loss_holding": float(pick("expiryLossHoldMinSeconds", 0) or 0),
         "expiry_profit_hold": float(pick("expiryProfitHoldMinSeconds", 0) or 0),
+        # Final N calendar days of a contract's life where no NEW position
+        # may be opened (closing stays allowed). Emitted here because this
+        # dict is the only thing `order_validator` sees: the field existed on
+        # every layer and merged correctly through NETTING_FIELDS, but was
+        # never put in this return, so the validator's `.get` always found
+        # nothing and the setting silently did nothing at ANY tier — segment,
+        # script or user. Same shape as the 19 dead per-user script rows.
+        "expiry_no_new_trade_days": int(pick("expiryNoNewTradeDays", 0) or 0),
         "expiry_intraday_margin": float(pick("expiryDayIntradayMargin", effective_margin_pct) or effective_margin_pct),
         # When True the three `expiry_*_margin` numbers in this dict are
         # % of notional; when False they're flat ₹ per lot (same shape as

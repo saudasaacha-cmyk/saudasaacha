@@ -426,7 +426,7 @@ async def validate(
     # closes but no fresh positions and no added lots, so nobody is still
     # building exposure into settlement. Admin square-off and the risk
     # engine are exempt — they exist to flatten.
-    _expiry_no_new_days = int(s.get("expiryNoNewTradeDays") or 0)
+    _expiry_no_new_days = int(s.get("expiry_no_new_trade_days") or 0)
     if (
         _expiry_no_new_days > 0
         and not is_squareoff
