@@ -80,24 +80,68 @@ _NAMED: dict[str, str] = {
 FIXED_HEADERS = ["Token", "Symbol", "Segment", "Trend"]
 
 
-def _round_like_tick(price: Decimal, tick: Any) -> Decimal:
-    """Trim a price to the instrument's DECIMAL PLACES — not to a tick multiple.
+# Excel number formats, reduced to "how many decimals does this SHOW".
+# A format has up to four `;`-separated sections (positive, negative, zero,
+# text); the first is what a price displays as. Quoted literals, escaped
+# characters and `[...]` conditions can all carry dots and digits that are
+# not placeholders, so they come out before anything is counted.
+_FMT_LITERAL_RE = re.compile(r'"[^"]*"|\\.|\[[^\]]*\]')
+_FMT_PLACEHOLDER_RE = re.compile(r"[0#?]")
 
-    Excel hands back the cached value of a formula, so a cell that reads
-    4249.17 arrives as 4249.17065447777 and every chip and line label then
-    carries fourteen digits. Rounding to the tick's precision fixes that
-    while leaving the operator's own number alone; snapping to a tick
-    MULTIPLE would silently move 4249.17 to 4249.15 on a 0.05-tick
-    instrument, and a level is a marker, not an order.
+
+def _format_decimals(number_format: Any) -> int | None:
+    """Decimal places the cell's own format puts on screen, or None when it
+    does not say (General, text, a date) and the tick has to decide instead.
+
+    This is the difference the operator sees. openpyxl reads a formula's
+    CACHED value, so a cell displaying 129,129 can arrive as
+    129129.4799999 — rounding that to the instrument's tick gives
+    129,129.48, and two digits nobody typed appear on the chart. The cell's
+    format is what Excel itself used to decide the display, so it is the
+    only thing that reproduces it.
     """
-    exp = -2
-    try:
-        t = to_decimal(tick)
-        if t > 0 and isinstance(t.as_tuple().exponent, int):
-            exp = int(t.as_tuple().exponent)
-    except Exception:  # noqa: BLE001
-        pass
-    places = min(max(-exp, 0), 8)
+    if not isinstance(number_format, str):
+        return None
+    section = _FMT_LITERAL_RE.sub("", number_format).split(";")[0]
+    if not _FMT_PLACEHOLDER_RE.search(section):
+        return None  # General, "@", or a format that shows no number at all
+    head, dot, tail = section.partition(".")
+    if not dot:
+        return 0
+    places = 0
+    for ch in tail:
+        if ch in "0#?":
+            places += 1
+        else:
+            break
+    return min(places, 8)
+
+
+def _round_like_tick(price: Decimal, tick: Any, places: int | None = None) -> Decimal:
+    """Trim a price to the DECIMAL PLACES it should show — not to a tick
+    multiple.
+
+    `places` is what the Excel cell's own format displays, and wins when the
+    cell states one: reproducing what the operator saw is the whole point,
+    and the tick is only a stand-in for it. Without that (General-formatted
+    cells, and every caller that has no sheet behind it) the instrument's
+    tick precision decides, which is what keeps a formula's cached
+    4249.17065447777 from reaching the chart with fourteen digits.
+
+    Snapping to a tick MULTIPLE is deliberately not done: that would
+    silently move 4249.17 to 4249.15 on a 0.05-tick instrument, and a level
+    is a marker, not an order.
+    """
+    if places is None:
+        exp = -2
+        try:
+            t = to_decimal(tick)
+            if t > 0 and isinstance(t.as_tuple().exponent, int):
+                exp = int(t.as_tuple().exponent)
+        except Exception:  # noqa: BLE001
+            pass
+        places = -exp
+    places = min(max(places, 0), 8)
     q = price.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_EVEN).normalize()
     # normalize() turns 100.00 into 1E+2 — put it back into plain notation.
     return q.quantize(Decimal(1)) if q.as_tuple().exponent > 0 else q
@@ -565,7 +609,11 @@ def _new_layout(rows: list[tuple[Any, ...]]) -> dict[str, Any]:
 
 
 def _parse_price(
-    raw: Any, inst: Instrument, slot: int, errors: list[str]
+    raw: Any,
+    inst: Instrument,
+    slot: int,
+    errors: list[str],
+    number_format: Any = None,
 ) -> Decimal | None:
     """One price cell. None = no line here; problems are collected, not
     raised, because an operator with forty rows wants every error at once."""
@@ -575,7 +623,9 @@ def _parse_price(
         # Operators paste formatted numbers ("4,249.17") straight out of
         # another sheet — a comma shouldn't reject the row.
         clean = raw.replace(",", "").strip() if isinstance(raw, str) else raw
-        price = _round_like_tick(to_decimal(clean), inst.tick_size)
+        price = _round_like_tick(
+            to_decimal(clean), inst.tick_size, _format_decimals(number_format)
+        )
     except Exception:  # noqa: BLE001
         errors.append(f"{inst.symbol}: 'Line {slot}' = {raw!r} is not a number")
         return None
@@ -590,13 +640,15 @@ def _legacy_entries(
     cols: dict[int, dict[str, int]],
     inst: Instrument,
     errors: list[str],
+    fmt_row: tuple[Any, ...] = (),
 ) -> list[ChartLevelEntry]:
     """Old layout: colour and label repeated on every instrument's row."""
     entries: list[ChartLevelEntry] = []
     for i in sorted(cols):
         c = cols[i]
         raw = row[c["price"]] if len(row) > c["price"] else None
-        price = _parse_price(raw, inst, i + 1, errors)
+        fmt = fmt_row[c["price"]] if len(fmt_row) > c["price"] else None
+        price = _parse_price(raw, inst, i + 1, errors, fmt)
         if price is None:
             continue
         lbl = _cell(row, c, "label")
@@ -617,13 +669,18 @@ def _line_entries(
     layout: dict[str, Any],
     inst: Instrument,
     errors: list[str],
+    fmt_row: tuple[Any, ...] = (),
 ) -> list[ChartLevelEntry]:
     """Current layout: the row carries prices only. Colour and label come
     from rows 2 and 3, so they are the same on every instrument."""
     entries: list[ChartLevelEntry] = []
     for n, idx in enumerate(layout["line_cols"]):
         price = _parse_price(
-            row[idx] if len(row) > idx else None, inst, n + 1, errors
+            row[idx] if len(row) > idx else None,
+            inst,
+            n + 1,
+            errors,
+            fmt_row[idx] if len(fmt_row) > idx else None,
         )
         if price is None:
             continue
@@ -649,7 +706,11 @@ async def import_workbook(admin: User, data: bytes) -> dict[str, Any]:
         raise ValueError(f"Not a readable .xlsx file: {exc}") from exc
     ws = wb.worksheets[0]
 
-    rows = list(ws.iter_rows(min_row=1, values_only=True))
+    # Cells, not `values_only`: a cell's number format is the only record of
+    # what the operator actually saw, and values_only discards it.
+    cell_rows = list(ws.iter_rows(min_row=1))
+    rows = [tuple(c.value for c in r) for r in cell_rows]
+    fmt_rows = [tuple(c.number_format for c in r) for r in cell_rows]
     if not rows:
         raise ValueError("The sheet is empty.")
 
@@ -676,7 +737,11 @@ async def import_workbook(admin: User, data: bytes) -> dict[str, Any]:
     touched: dict[str, list[Decimal]] = {}
     changed_tokens: list[str] = []
 
-    for row in rows[body_start:]:
+    # Both lists are built from the same `cell_rows`, so they are the same
+    # length by construction — `strict` says so rather than trusting it.
+    for row, fmt_row in zip(
+        rows[body_start:], fmt_rows[body_start:], strict=True
+    ):
         if not row or row[0] in (None, ""):
             continue
         token = str(row[0]).strip()
@@ -697,12 +762,12 @@ async def import_workbook(admin: User, data: bytes) -> dict[str, Any]:
 
         trend: str | None = None
         if legacy:
-            entries = _legacy_entries(row, legacy, inst, errors)
+            entries = _legacy_entries(row, legacy, inst, errors, fmt_row)
         else:
             t_idx = layout["trend_idx"]
             if t_idx is not None and len(row) > t_idx:
                 trend = normalize_trend(row[t_idx])
-            entries = _line_entries(row, layout, inst, errors)
+            entries = _line_entries(row, layout, inst, errors, fmt_row)
 
         n_saved = await _upsert(
             admin, inst, entries, f, trend=trend,

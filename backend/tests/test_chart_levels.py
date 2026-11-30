@@ -10,15 +10,21 @@ level to the wrong colour.
 
 from __future__ import annotations
 
+import inspect
 from decimal import Decimal
+
+import pytest
 
 from app.services.chart_level_service import (
     DEFAULT_COLORS,
     DEFAULT_LEVELS,
     FIXED_HEADERS,
     _column_map,
+    _format_decimals,
     _new_layout,
+    _parse_price,
     _round_like_tick,
+    import_workbook,
     normalize_color,
     normalize_trend,
 )
@@ -257,3 +263,81 @@ def test_nearest_contract_is_the_front_month():
         _inst("GOLD26DECFUT", expiry=(now + timedelta(days=2)).replace(tzinfo=timezone.utc)),
     ]
     assert _nearest_contract(mixed).symbol == "GOLD26DECFUT"
+
+
+# ── What the operator SAW is what the chart must draw ────────────────
+# openpyxl reads a formula's cached value, so a cell displaying 129,129 can
+# arrive as 129129.4799999. Rounding that to the instrument's tick put
+# 129,129.48 on the chart — two digits nobody typed. The cell's own number
+# format is what Excel used to decide the display, so it decides here too.
+@pytest.mark.parametrize(
+    ("fmt", "places"),
+    [
+        ("0", 0),
+        ("#,##0", 0),
+        ("0.00", 2),
+        ("#,##0.000", 3),
+        ('"$"#,##0.00', 2),        # quoted literal must not be counted
+        ('"Rs."0.00', 2),          # ...and a literal may itself contain a dot
+        ('"Rs."#,##0', 0),         # which must not be read as the decimal point
+        ("[$-4009]#,##0.00", 2),   # locale/currency condition is not a number
+        ("0.00;[Red]-0.00", 2),    # only the positive section decides
+        ("0.00_);(0.00)", 2),      # alignment padding is not a placeholder
+        ("0.0%", 1),
+    ],
+)
+def test_a_stated_format_gives_the_decimals_it_shows(fmt, places):
+    assert _format_decimals(fmt) == places
+
+
+@pytest.mark.parametrize("fmt", ["General", "@", "dd-mm-yyyy", None, 0, ""])
+def test_a_format_that_states_nothing_defers_to_the_tick(fmt):
+    """General shows the number as-is and a date or text format shows no
+    price at all — none of them is a display the operator chose a precision
+    in, so the instrument's tick decides instead."""
+    assert _format_decimals(fmt) is None
+
+
+def _priced_inst(tick="0.01"):
+    """Only the two fields `_parse_price` reads. `_inst` above is a different
+    stub for the root-grouping tests and takes a symbol, not a tick."""
+    return SimpleNamespace(symbol="GOLD", tick_size=Decimal(tick))
+
+
+def test_the_cached_value_of_a_formula_is_shown_as_the_cell_showed_it():
+    """THE bug, in one line: Excel displayed 129,129 and the chart drew
+    129,129.48."""
+    errors: list[str] = []
+    assert _parse_price(129129.4799999, _priced_inst(), 1, errors, "#,##0") == Decimal("129129")
+    assert errors == []
+
+
+def test_a_general_cell_still_falls_back_to_the_tick():
+    """The fourteen-digit fix has to survive this change — a General cell
+    states no precision, so the tick is still what stops 4249.17065447777
+    reaching the chart whole."""
+    errors: list[str] = []
+    assert _parse_price(4249.17065447777, _priced_inst(), 1, errors, "General") == Decimal("4249.17")
+    assert _parse_price(4249.17065447777, _priced_inst(), 1, errors, None) == Decimal("4249.17")
+    assert errors == []
+
+
+def test_a_stated_format_is_obeyed_even_when_it_is_finer_than_the_tick():
+    """The operator's display wins outright. A sheet that shows three
+    decimals on a two-decimal tick meant three."""
+    errors: list[str] = []
+    assert _parse_price(1.23456, _priced_inst("0.01"), 1, errors, "0.000") == Decimal("1.235")
+
+
+def test_places_beats_the_tick_in_the_rounder_itself():
+    assert _round_like_tick(Decimal("129129.4799999"), Decimal("0.01"), 0) == Decimal("129129")
+    # None = "nothing said", which is the old tick path unchanged.
+    assert _round_like_tick(Decimal("129129.4799999"), Decimal("0.01"), None) == Decimal("129129.48")
+
+
+def test_the_import_reads_number_formats_rather_than_values_only():
+    """The parser can only honour a format the reader kept. `values_only`
+    throws it away, which is why this is pinned against the source."""
+    src = inspect.getsource(import_workbook)
+    assert "number_format" in src
+    assert "values_only=True" not in src
