@@ -14,19 +14,25 @@ import inspect
 from decimal import Decimal
 
 import pytest
+from bson import Decimal128
 
+from app.models.chart_level import ChartLevelEntry
 from app.services.chart_level_service import (
     DEFAULT_COLORS,
     DEFAULT_LEVELS,
     FIXED_HEADERS,
     _column_map,
     _format_decimals,
+    _legacy_entries,
+    _line_entries,
     _new_layout,
     _parse_price,
+    _price_text,
     _round_like_tick,
     import_workbook,
     normalize_color,
     normalize_trend,
+    to_dict,
 )
 
 
@@ -341,3 +347,100 @@ def test_the_import_reads_number_formats_rather_than_values_only():
     src = inspect.getsource(import_workbook)
     assert "number_format" in src
     assert "values_only=True" not in src
+
+
+# ── The chart draws the sheet's own number, not the tick's ───────────
+# TradingView formats its axis label from the chart's price scale, which is
+# the instrument's tick, so a level the sheet showed as 129,129 was drawn
+# 129,129.00. The server now sends the text and the chart prints that.
+@pytest.mark.parametrize(
+    ("price", "decimals", "text"),
+    [
+        ("129129", 0, "129,129"),       # sheet said #,##0 — no decimals at all
+        ("4249.1", 2, "4,249.10"),      # sheet said 0.00 — the zero is kept
+        ("1.235", 3, "1.235"),
+        ("129129", None, "129,129"),    # nothing stated: the tick decides
+        ("4249.17065447777", None, "4,249.17"),
+    ],
+)
+def test_the_label_text_is_the_price_as_the_cell_showed_it(price, decimals, text):
+    entry = ChartLevelEntry(price=Decimal128(price), decimals=decimals)
+    assert _price_text(entry, Decimal("0.01")) == text
+
+
+def test_a_trailing_zero_survives_only_because_decimals_is_stored():
+    """The stored Decimal is normalised, so 4249.10 comes back as 4249.1 and
+    the scale alone cannot say the sheet showed two places. `decimals` is
+    what carries that, which is why it is a field and not a guess."""
+    entry = ChartLevelEntry(price=Decimal128("4249.1"), decimals=2)
+    assert str(entry.price.to_decimal()) == "4249.1"
+    assert _price_text(entry, Decimal("0.01")) == "4,249.10"
+
+
+def test_the_line_still_sits_at_the_full_price_it_is_labelled_with():
+    """The label is cosmetic; the geometry must not move with it. A level
+    drawn at a rounded price would mark the wrong spot on the chart."""
+    doc = SimpleNamespace(
+        token="1", symbol="GOLD", segment="MCX_FUT", trend=None,
+        levels=[ChartLevelEntry(price=Decimal128("129129"), decimals=0)],
+    )
+    out = to_dict(doc, Decimal("0.01"))["levels"][0]
+    assert out["price"] == 129129.0
+    assert out["price_text"] == "129,129"
+
+
+def test_every_level_carries_a_text_so_the_chart_never_half_switches():
+    """The chart turns TradingView's own label off per level, keyed on this
+    field being present. A level without one would silently lose its price."""
+    doc = SimpleNamespace(
+        token="1", symbol="GOLD", segment="MCX_FUT", trend=None,
+        levels=[
+            ChartLevelEntry(price=Decimal128("129129"), decimals=0),
+            ChartLevelEntry(price=Decimal128("4249.17065447777")),
+        ],
+    )
+    for lv in to_dict(doc, Decimal("0.01"))["levels"]:
+        assert isinstance(lv["price_text"], str) and lv["price_text"]
+
+
+def test_the_import_path_carries_both_the_price_and_the_cells_decimals():
+    """The real builder, with the formats beside the values. Everything above
+    constructs entries by hand; this is the only test that proves the two
+    actually travel together out of a sheet."""
+    layout = _new_layout(_sheet())
+    row = (
+        "NATGAS", "NATGAS", "Commodities", "Downtrend",
+        129129.4799999,     # cell displayed 129,129
+        4249.17065447777,   # cell displayed whatever General shows
+        88,                 # cell displayed 88.00
+    )
+    fmt_row = (None, None, None, None, "#,##0", "General", "0.00")
+    errors: list[str] = []
+    entries = _line_entries(row, layout, _priced_inst("0.01"), errors, fmt_row)
+    assert errors == []
+    assert [e.decimals for e in entries] == [0, None, 2]
+    assert [_price_text(e, Decimal("0.01")) for e in entries] == [
+        "129,129",
+        "4,249.17",
+        "88.00",
+    ]
+
+
+def test_the_old_sheet_layout_carries_the_cells_decimals_too():
+    """The legacy parser is a live path — operators still re-upload sheets
+    downloaded before the reorder — and it builds its entries separately. A
+    fix applied to only one of the two builders leaves half the uploads
+    still showing digits nobody typed."""
+    old = ["Token", "Symbol", "Segment"]
+    for i in range(1, 3):
+        old += [f"Price {i}", f"Color {i}", f"Label {i}"]
+    cols = _column_map(tuple(old))
+    row = ("NATGAS", "NATGAS", "Commodities",
+           129129.4799999, "#E31E24", "MF",
+           4249.17065447777, "sky", "D1")
+    fmt_row = (None, None, None, "#,##0", None, None, "General", None, None)
+    errors: list[str] = []
+    entries = _legacy_entries(row, cols, _priced_inst("0.01"), errors, fmt_row)
+    assert errors == []
+    assert [e.decimals for e in entries] == [0, None]
+    assert [_price_text(e, Decimal("0.01")) for e in entries] == ["129,129", "4,249.17"]

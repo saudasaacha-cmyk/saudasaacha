@@ -490,7 +490,16 @@ export const MarketwatchAPI = {
     unwrap<any>(api.delete(`/user/marketwatch/segment/${segmentName}/items/${token}`)),
 };
 
-export type ChartLevel = { price: number; color: string; label: string | null };
+export type ChartLevel = {
+  price: number;
+  // The price as the admin's Excel cell displayed it. The line SITS at
+  // `price`; it is LABELLED with this, because TradingView's own axis label
+  // formats from the instrument's tick and would show 129,129.00 for a
+  // sheet that said 129,129. Absent on an older backend — fall back then.
+  price_text?: string | null;
+  color: string;
+  label: string | null;
+};
 export type ChartLevelsResponse = { levels: ChartLevel[]; trend: string | null };
 
 export const InstrumentAPI = {

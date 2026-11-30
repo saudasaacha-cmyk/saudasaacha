@@ -655,6 +655,7 @@ def _legacy_entries(
         entries.append(
             ChartLevelEntry(
                 price=Decimal128(str(price)),
+                decimals=_format_decimals(fmt),
                 color=normalize_color(
                     _cell(row, c, "color"), DEFAULT_COLORS[i % len(DEFAULT_COLORS)]
                 ),
@@ -675,18 +676,16 @@ def _line_entries(
     from rows 2 and 3, so they are the same on every instrument."""
     entries: list[ChartLevelEntry] = []
     for n, idx in enumerate(layout["line_cols"]):
+        fmt = fmt_row[idx] if len(fmt_row) > idx else None
         price = _parse_price(
-            row[idx] if len(row) > idx else None,
-            inst,
-            n + 1,
-            errors,
-            fmt_row[idx] if len(fmt_row) > idx else None,
+            row[idx] if len(row) > idx else None, inst, n + 1, errors, fmt
         )
         if price is None:
             continue
         entries.append(
             ChartLevelEntry(
                 price=Decimal128(str(price)),
+                decimals=_format_decimals(fmt),
                 color=layout["colors"][n],
                 label=layout["labels"][n],
             )
@@ -890,6 +889,27 @@ async def _offscreen_warnings(
 
 
 # ── reads ────────────────────────────────────────────────────────────
+def _price_text(e: ChartLevelEntry, tick: Any) -> str:
+    """The price written the way the operator's sheet wrote it.
+
+    TradingView builds its own axis label from the chart's price scale,
+    which comes from the instrument's tick — two decimals on a 0.01 tick,
+    whatever the level is. So the chart draws THIS string instead, and a
+    sheet showing 129,129 stays 129,129 rather than becoming 129,129.00.
+
+    `decimals` is what the cell's format stated. Without it (General cells,
+    and every row written before this existed) the tick decides and the
+    rounded value's own scale is used, which is the label as it has always
+    been bar the spurious digits.
+    """
+    shown = _round_like_tick(e.price.to_decimal(), tick, e.decimals)
+    places = e.decimals
+    if places is None:
+        exp = shown.as_tuple().exponent
+        places = max(-exp, 0) if isinstance(exp, int) else 0
+    return f"{shown:,.{places}f}"
+
+
 def to_dict(doc: ChartLevel, tick: Any = None) -> dict[str, Any]:
     return {
         "token": doc.token,
@@ -901,6 +921,10 @@ def to_dict(doc: ChartLevel, tick: Any = None) -> dict[str, Any]:
                 # Rounded on the way out as well as in: rows written before the
                 # rounding existed still hold Excel's fourteen-digit float.
                 "price": float(_round_like_tick(e.price.to_decimal(), tick)),
+                # The line SITS at `price`; it is LABELLED with this. The two
+                # differ whenever the sheet showed fewer decimals than the
+                # tick carries, which is the whole point of it.
+                "price_text": _price_text(e, tick),
                 "color": e.color,
                 "label": e.label,
             }

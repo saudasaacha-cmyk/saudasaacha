@@ -367,6 +367,8 @@ function TradingViewChartInner({
       } catch {}
       for (const lv of levelsRef.current) {
         if (!Number.isFinite(lv.price) || lv.price <= 0) continue;
+        const showOwnPrice =
+          typeof lv.price_text === "string" && lv.price_text.length > 0;
         try {
           // createShape resolves to the id — it does NOT return it. Reading
           // the promise as an id meant every failure below surfaced as an
@@ -381,7 +383,15 @@ function TradingViewChartInner({
               disableSave: true,
               disableUndo: true,
               zOrder: "top",
-              text: lv.label || "",
+              // The library's own price label formats from the chart's
+              // price scale — the instrument's tick — so a level the admin's
+              // sheet showed as 129,129 is drawn 129,129.00. When the server
+              // sends the sheet's own text we switch that label off and put
+              // the number in the line's text instead. An older backend
+              // sends none, and then nothing changes.
+              text: showOwnPrice
+                ? [lv.label, lv.price_text].filter(Boolean).join("  ")
+                : lv.label || "",
               // Per-shape overrides are the TOOL's own property names —
               // `linecolor`, not `linetoolhorzline.linecolor`. The prefixed
               // form belongs to widget.applyOverrides() (global defaults).
@@ -396,7 +406,7 @@ function TradingViewChartInner({
                 linecolor: lv.color,
                 linewidth: 2,
                 linestyle: 0,
-                showPrice: true,
+                showPrice: !showOwnPrice,
                 textcolor: lv.color,
                 horzLabelsAlign: "right",
                 vertLabelsAlign: "bottom",

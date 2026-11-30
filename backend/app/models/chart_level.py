@@ -26,6 +26,12 @@ class ChartLevelEntry(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     price: Decimal128
+    # Decimal places the operator's own Excel cell displayed, when its number
+    # format stated one. The chart draws the price with exactly these, so a
+    # sheet showing 129,129 does not become 129,129.00 on screen. None = the
+    # cell said nothing (General, or the row predates this), and the
+    # instrument's tick decides as it always did.
+    decimals: int | None = None
     # #RRGGBB. Validated on import so a typo can't reach the chart as a
     # broken CSS colour, which TradingView silently renders as black.
     color: str = "#E31E24"
