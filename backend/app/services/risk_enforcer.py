@@ -1230,7 +1230,17 @@ async def enforce_once(shard_id: int = 0, num_shards: int = 1) -> int:
     stale_oids = [ObjectId(uid) for uid in stale_ids]
 
     async def _fetch_ltp_quotes() -> tuple[dict[str, Any], dict[str, Any]]:
-        if num_shards > 1:
+        # The zero-network path reads this worker's in-memory `_state`, which
+        # is only live where the market tick loop actually runs. The old test
+        # was `num_shards > 1` — it assumed an unsharded enforcer co-located
+        # with the feed leader. It does not: on 2026-11-30 the pump ran on
+        # worker 280393 and the enforcer on 280391, where `_state` held quotes
+        # from 26 Nov. The enforcer marked a book at those prices, invented a
+        # Rs 3.22 lakh floating loss and stopped the account out at a price
+        # the market never printed. Ask where the pump IS, not how many shards
+        # there are; `mdlive` is shared and expires, so it cannot go stale
+        # unnoticed.
+        if num_shards > 1 or not market_data_service.tick_loop_is_local():
             return await market_data_service.get_ltp_quote_batch_mdlive(all_tokens)
         return (
             {tok: market_data_service.get_ltp_instant(tok) for tok in all_tokens},

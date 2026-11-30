@@ -1216,6 +1216,34 @@ async def get_display_ltp(token: str) -> Decimal:
     return quantize_money(to_decimal(q.get("last_ltp") or 0))
 
 
+# How old an in-memory `_state` quote may be before it stops counting as a
+# live price. `_state` entries carry `ts` (stamped by the tick loop) but NEVER
+# expire, and nothing re-reads a token nobody is looking at — so a slot can sit
+# on a price from days ago. On 2026-11-30 the risk enforcer marked a user's
+# COPPER26DECFUT/ZINC26DECFUT at quotes from 26 Nov (1137.35 / 359.50 — both
+# BELOW that day's entire traded range), computed a Rs 3.22 lakh floating loss
+# that did not exist, stopped the account out and filled at those same prices.
+# `mdlive` already carries a 30 s TTL for exactly this reason; `_state` had
+# nothing. Matched to it, with room for one slow pump pass.
+_STATE_MAX_AGE_MS = 30_000
+
+
+def _state_if_fresh(token: str) -> dict[str, Any] | None:
+    """The `_state` slot for *token*, but only while it can still be called
+    live. An undated slot is rejected: we cannot prove it is current, and a
+    price we cannot date must never move money."""
+    q = _state.get(str(token))
+    if not q:
+        return None
+    try:
+        ts = float(q.get("ts") or 0)
+    except (TypeError, ValueError):
+        return None
+    if ts <= 0 or (_t.time() * 1000 - ts) > _STATE_MAX_AGE_MS:
+        return None
+    return q
+
+
 def get_ltp_instant(token: str) -> Decimal | None:
     """Read LTP from the in-memory WS state with ZERO network calls.
 
@@ -1226,7 +1254,7 @@ def get_ltp_instant(token: str) -> Decimal | None:
     Returns ``None`` when the token has no WS price yet — the risk
     enforcer's existing zero-LTP guard skips those positions safely.
     """
-    q = _state.get(str(token))
+    q = _state_if_fresh(token)
     if q:
         try:
             v = to_decimal(q.get("ltp") or 0)
@@ -1255,6 +1283,19 @@ def get_ltp_instant(token: str) -> Decimal | None:
     return None
 
 
+def tick_loop_is_local() -> bool:
+    """True when the market tick loop runs in THIS process.
+
+    The risk enforcer's zero-network fast path assumed it co-located with the
+    feed leader. In production it does not — on 2026-11-30 the pump ran on
+    worker 280393 while the enforcer ran on 280391, whose `_state` is only
+    ever written by whatever `get_quote()` calls happen to land there. Off the
+    leader the enforcer must read `mdlive`, which every worker shares and
+    which expires.
+    """
+    return _running
+
+
 def get_quote_instant(token: str) -> dict[str, Any]:
     """Return a shallow copy of the in-memory WS state for *token*.
 
@@ -1267,9 +1308,11 @@ def get_quote_instant(token: str) -> dict[str, Any]:
     the next TTL boundary and cascading further).
 
     Returns an empty dict when the token has no WS state yet — callers must
-    fall back gracefully (use LTP as-is) when bid/ask are absent.
+    fall back gracefully (use LTP as-is) when bid/ask are absent. A slot too
+    old to be called live is treated the same way: the bid/ask close-side mark
+    is a refinement, and a stale one prices an exit where nobody is bidding.
     """
-    q = _state.get(str(token))
+    q = _state_if_fresh(token)
     if q:
         return dict(q)
     # Same _state-miss fallback as get_ltp_instant: read the live WS tick
