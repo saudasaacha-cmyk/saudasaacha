@@ -74,3 +74,59 @@ def test_the_enforcer_can_tell_whether_the_pump_is_local():
         assert mds.tick_loop_is_local() is True
     finally:
         mds._running = before
+
+
+# ── the quote path (what the screen polls) ──────────────────────────────
+# 2026-12-04: the stale-price guard above only covered the risk enforcer.
+# `get_quote` decided "cold" by asking whether `_state` held a price at all,
+# so an old-but-positive slot counted as warm, the shared `mdlive` read was
+# skipped, and the overlay handed that slot back as the live quote. 2 of 40
+# polls for GOLD26DECFUT returned 128040 against a live 124531.
+
+@pytest.mark.asyncio
+async def test_a_stale_slot_does_not_shadow_the_shared_price(monkeypatch):
+    """An aged slot must fall through to `mdlive`, which every worker shares
+    and which expires, instead of being served as current."""
+    _put(STALE, age_ms=4 * 24 * 60 * 60 * 1000)
+    shared = {"token": TOKEN, "ltp": 1157.5, "bid": 1156.85, "ask": 1157.3}
+
+    async def _fake_mdlive(tok):
+        return dict(shared) if str(tok) == TOKEN else None
+
+    monkeypatch.setattr(mds, "_read_mdlive", _fake_mdlive)
+    mds._quote_cache.pop(TOKEN, None)
+    q = await mds.get_quote(TOKEN)
+    assert q["ltp"] == pytest.approx(1157.5), "served the 26-Nov price again"
+
+
+@pytest.mark.asyncio
+async def test_a_current_slot_still_wins_without_a_redis_round_trip(monkeypatch):
+    async def _boom(tok):
+        raise AssertionError("fresh state must not go to Redis")
+
+    monkeypatch.setattr(mds, "_read_mdlive", _boom)
+    _put(FRESH, age_ms=200)
+    mds._quote_cache.pop(TOKEN, None)
+    q = await mds.get_quote(TOKEN)
+    assert q["ltp"] == pytest.approx(1159.15)
+
+
+@pytest.mark.asyncio
+async def test_with_no_live_price_anywhere_the_slot_stops_claiming_one(monkeypatch):
+    """No tick here, none on the leader: the answer is "no price", not a
+    four-day-old one. `get_ltp` then returns 0 and the STALE_FEED guard keeps
+    a fill off a dead feed."""
+    _put(STALE, age_ms=4 * 24 * 60 * 60 * 1000)
+
+    async def _none(tok):
+        return None
+
+    async def _passthrough(token, base, **kw):
+        return base  # what a silent feed actually does
+
+    monkeypatch.setattr(mds, "_read_mdlive", _none)
+    monkeypatch.setattr(mds, "_overlay_all", _passthrough)
+    mds._quote_cache.pop(TOKEN, None)
+    q = await mds.get_quote(TOKEN)
+    assert float(q.get("ltp") or 0) == 0.0, "1137.35 leaked through as live"
+    assert float(q.get("bid") or 0) == 0.0

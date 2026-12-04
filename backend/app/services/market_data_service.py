@@ -1151,7 +1151,15 @@ async def get_quote(token: str) -> dict[str, Any]:
     # every cold quote). On a warm worker (leader / single-process) `_state`
     # always carries the price, so this branch never runs and the original
     # path below is taken unchanged.
-    st = _state.get(str(token))
+    # "Cold" has to mean NO USABLE PRICE, not merely "no price at all". This
+    # read `_state` directly, so a slot holding an old-but-positive price was
+    # treated as warm, the `mdlive` branch below was skipped, and the overlay
+    # handed that slot straight back as a live quote. Measured on 2026-12-04:
+    # 2 of 40 calls for GOLD26DECFUT returned 128040 against a live 124531,
+    # and 4 of 40 for COPPER26DECFUT returned 1187.70 against 1157.50 — the
+    # price visibly jumping up and down as polls landed on different workers.
+    # `_state_if_fresh` applies the same age limit `mdlive` has always had.
+    st = _state_if_fresh(token)
     st_cold = True
     if st:
         try:
@@ -1179,6 +1187,18 @@ async def get_quote(token: str) -> dict[str, Any]:
                 subscribe([token])
             except Exception:  # pragma: no cover - never break a quote
                 logger.debug("quote_cold_subscribe_failed", exc_info=True)
+    # Neither this worker nor the leader has a current price. Whatever the
+    # slot still holds is too old to pass off as live, and `_overlay_all`
+    # returns its base untouched when no feed answers — which is exactly how
+    # a stale price reached the screen. Clear the live fields so the base is
+    # honest: `_attach_last_quote` below still supplies `last_ltp` for
+    # display, and `get_ltp` returns 0 so the STALE_FEED guard keeps a fill
+    # off a dead feed. Same intent as the `mdlast` note above.
+    if st_cold and _state_if_fresh(token) is None:
+        aged = _state.get(str(token))
+        if aged is not None:
+            for _k in ("ltp", "bid", "ask"):
+                aged[_k] = 0.0
     q = await _ensure_quote(token)
     out = await _overlay_all(token, q)
     await _persist_last_quote(token, out)
