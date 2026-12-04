@@ -199,6 +199,50 @@ async def _stamp_close_reason(position_id: Any, tag: str) -> None:
         )
 
 
+# How far outside the day's own traded range a forced exit price may sit
+# before we refuse to act on it. Half a percent covers tick rounding and the
+# spread markup without admitting a price from another session.
+_LIQUIDATION_BAND_SLACK = Decimal("0.005")
+
+
+async def _price_contradicts_the_feed(token: str, mark: Decimal) -> str | None:
+    """Reason to REFUSE a forced exit at *mark*, or None to go ahead.
+
+    The last line of defence for a liquidation. Every force-close path funnels
+    through `_squareoff_position`, and each one prices the exit from a mark
+    computed earlier in the sweep — `p.ltp` for a stop-out, the trigger for an
+    SL/TP. If that mark came from a feed read that was not current, the close
+    books at a price the market never showed, and the loss becomes real.
+    2026-11-30: CL02250047 was flattened at 1137.35 and 359.50, quotes from
+    26 Nov; COPPER's own range that day was 1152.00-1175.00.
+
+    So ask the SHARED, expiring snapshot what the instrument has actually
+    traded at today and refuse a mark outside it. The check is worth
+    something precisely because the range comes from a different read than
+    the mark: a genuine move carries the day's high or low with it, while a
+    price from another session does not.
+
+    Returns None whenever it cannot judge — no range, a crossed range, a
+    non-positive mark. A guard that fires on missing data would block real
+    stop-outs, which costs the user more than it saves.
+    """
+    if mark is None or mark <= 0:
+        return None
+    try:
+        _, quotes = await market_data_service.get_ltp_quote_batch_mdlive([str(token)])
+        q = quotes.get(str(token)) or {}
+        low, high = to_decimal(q.get("low") or 0), to_decimal(q.get("high") or 0)
+    except Exception:  # noqa: BLE001 — a cache hiccup must not block a close
+        return None
+    if low <= 0 or high <= 0 or high < low:
+        return None
+    floor = low * (Decimal(1) - _LIQUIDATION_BAND_SLACK)
+    ceil = high * (Decimal(1) + _LIQUIDATION_BAND_SLACK)
+    if floor <= mark <= ceil:
+        return None
+    return f"mark {mark} outside today's traded range {low}-{high}"
+
+
 async def _squareoff_position(
     user: User,
     p: Position,
@@ -221,6 +265,24 @@ async def _squareoff_position(
     through; SL/TP triggers by definition fire at the current LTP, so
     they always land well inside that cap."""
     if p.quantity == 0:
+        return
+    # Never liquidate on a price the feed itself does not recognise. The
+    # enforcer retries every second, so skipping a tick costs nothing when
+    # the price is real — it will be inside the range that the same move
+    # just widened. When it is not real, this is what stops a user being
+    # closed out at a rate that never traded.
+    _contradiction = await _price_contradicts_the_feed(p.instrument.token, fill_at)
+    if _contradiction:
+        logger.error(
+            "liquidation_price_refused",
+            extra={
+                "user_id": str(user.id),
+                "position_id": str(p.id),
+                "symbol": p.instrument.symbol,
+                "reason": reason,
+                "detail": _contradiction,
+            },
+        )
         return
     action = OrderAction.SELL if p.quantity > 0 else OrderAction.BUY
     qty = abs(p.quantity)
