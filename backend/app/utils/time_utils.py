@@ -192,6 +192,25 @@ NSE_BSE_CLOSE: time = time(16, 0)
 # "market band hai phir bhi trade close ho gaya" phantom-close bug that
 # hit weekday mornings (most visibly Monday) between 00:00 and 09:15 IST.
 NSE_BSE_OPEN: time = time(9, 15)
+
+# NSE moved the derivatives bell to 15:45 from 7-Dec-2026 (circular
+# NSE/FAOP/77356) and left equity CASH at 15:30, so one close no longer
+# describes the group. Three rules now share it:
+#   • cash equity        → 15:30, unchanged (`settings.MARKET_CLOSE_TIME`)
+#   • stock + index F&O  → 15:45
+#   • an INDEX contract on its OWN expiry day → 15:30
+# Both ends matter on a B-Book: stopping fifteen minutes early turns traders
+# away from a live session, and running fifteen minutes late fills them
+# against a feed the exchange stopped printing.
+NSE_BSE_FNO_ENTRY_CLOSE: time = time(15, 45)
+
+# The cash half of INDIAN_EQUITY_FNO_SEGMENTS. Everything else in that set is
+# a future or an option, which is why this is the list spelled out — it is
+# short and closed, and adding a derivative segment should not need a second
+# edit here to keep its close right.
+NSE_BSE_CASH_SEGMENTS: frozenset[str] = frozenset({
+    "NSE_EQUITY", "NSE_EQ", "BSE_EQUITY", "BSE_EQ",
+})
 MCX_OPEN: time = time(9, 0)
 
 INDIAN_EQUITY_FNO_SEGMENTS: frozenset[str] = frozenset({
@@ -328,13 +347,16 @@ def session_group_for_segment(segment: str | None) -> str | None:
 
 
 def order_entry_close_for_segment(
-    segment: str | None, at: datetime | None = None
+    segment: str | None,
+    at: datetime | None = None,
+    *,
+    expiring_index: bool = False,
 ) -> time | None:
     """The time the validator stops accepting NEW orders for this segment.
 
     Distinct from `market_close_time_for_segment`, which is when the risk and
     rollover gate treats the session as over. For NSE/BSE those differ on
-    purpose (15:30 bell vs a 16:00 gate); for MCX they coincide. Treating them
+    purpose (the bell vs a 16:00 gate); for MCX they coincide. Treating them
     as one number is how they drifted fifteen minutes apart and turned traders
     away over a live MCX session.
     """
@@ -347,11 +369,23 @@ def order_entry_close_for_segment(
         # admin override, so defer to it rather than re-deciding here.
         return mcx_session_end(at)
     if override is not None:
+        # One override for the whole group, deliberately blunt: an operator
+        # reaching for it is overriding the exchange, and splitting it per
+        # segment would leave them unable to say "everything stops now".
         return override
     try:
-        return parse_hhmm(settings.MARKET_CLOSE_TIME)
+        cash_close = parse_hhmm(settings.MARKET_CLOSE_TIME)
     except Exception:  # noqa: BLE001
         return None
+    if (segment or "").strip().upper() in NSE_BSE_CASH_SEGMENTS:
+        return cash_close
+    # An index contract trades its LAST day on the cash clock while its
+    # unexpired siblings run to 15:45. The caller decides this, because
+    # whether a contract is an index one and whether today is its expiry are
+    # facts about the instrument, not about the segment string.
+    if expiring_index:
+        return cash_close
+    return NSE_BSE_FNO_ENTRY_CLOSE
 
 
 def market_close_time_for_segment(

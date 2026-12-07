@@ -1336,6 +1336,17 @@ async def validate(
 
             from app.core.config import settings as cfg
 
+            # NSE stops an INDEX contract at the cash bell on its OWN expiry
+            # day and lets every other derivative run the extra quarter hour
+            # (NSE/FAOP/77356, 7-Dec-2026). Decided here because it is a fact
+            # about this instrument — its underlying and its expiry — which a
+            # segment string cannot carry.
+            _expiring_index = bool(
+                instrument.expiry
+                and instrument.expiry == ist.date()
+                and netting_service.is_index_underlying(instrument.symbol)
+            )
+
             # One window for both groups, resolved through the SAME helpers the
             # risk gate uses — so an admin's session override and the
             # DST-derived MCX close reach order entry too. This used to be two
@@ -1353,7 +1364,9 @@ async def validate(
                 if _mu is not None
                 else (
                     market_open_time_for_segment(seg_upper),
-                    order_entry_close_for_segment(seg_upper, ist),
+                    order_entry_close_for_segment(
+                        seg_upper, ist, expiring_index=_expiring_index
+                    ),
                 )
             )
             if open_t is None or close_t is None:

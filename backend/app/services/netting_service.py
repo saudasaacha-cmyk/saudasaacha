@@ -1992,6 +1992,20 @@ _INDEX_UNDERLYING_ROOTS: tuple[str, ...] = (
 )
 
 
+def is_index_underlying(symbol: str | None) -> bool:
+    """True when this symbol's underlying is an INDEX rather than a stock.
+
+    Public because the session clock needs it too: from 7-Dec-2026 an index
+    contract stops at 15:30 on its own expiry day while a stock one runs to
+    15:45. `resolve_admin_row` cannot answer that for BSE — SENSEX and BANKEX
+    options resolve to the single `BSE_OPT` row, which carries no stock/index
+    distinction — so both callers share the root list instead of the row.
+    """
+    if not symbol:
+        return False
+    return str(symbol).upper().lstrip().startswith(_INDEX_UNDERLYING_ROOTS)
+
+
 def resolve_admin_row(segment_type: str, symbol: str | None = None) -> str:
     """Instrument SegmentType → admin settings-row name, SYMBOL-AWARE.
 

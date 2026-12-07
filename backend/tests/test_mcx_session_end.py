@@ -164,7 +164,10 @@ def test_the_new_order_gate_resolves_per_request():
     `mcx_session_end` through `order_entry_close_for_segment`, which also
     folds in the admin's session override."""
     s = src(order_validator)
-    assert "order_entry_close_for_segment(seg_upper, ist)" in s
+    # Whitespace-stripped so the pin survives the call being wrapped or given
+    # another keyword — what matters is that BOTH the segment and the
+    # per-request instant reach it, not how the line is laid out.
+    assert "order_entry_close_for_segment(seg_upper,ist" in "".join(s.split())
     assert "_t(23, 30)" not in s and "_t(23, 55)" not in s
     # The old branch hard-coded MCX's OPEN as a local time(9, 0) too.
     assert "_t(9, 0)" not in s

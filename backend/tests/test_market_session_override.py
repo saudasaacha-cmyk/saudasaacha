@@ -235,3 +235,102 @@ def test_an_override_cannot_make_the_mcx_rollover_unreachable():
     assert hhmm(close) == (23, 59)
     fire_after = (close.hour, min(close.minute + 1, 59))
     assert fire_after <= (23, 59)
+
+
+# ── NSE/FAOP/77356, 7-Dec-2026: cash and derivatives split ───────────
+# NSE moved the derivatives bell to 15:45 and left equity cash at 15:30, so
+# one close no longer describes the NSE_BSE group. Both directions cost real
+# money on a B-Book: fifteen minutes short turns traders away from a live
+# session, fifteen long fills them against a feed the exchange has stopped.
+CASH, STK_FUT, IDX_OPT = "NSE_EQUITY", "NSE_FUTURE", "NFO_OPTION"
+
+
+@pytest.mark.parametrize("seg", sorted(tu.NSE_BSE_CASH_SEGMENTS))
+def test_equity_cash_still_stops_at_the_old_bell(seg):
+    assert hhmm(tu.order_entry_close_for_segment(seg)) == (15, 30)
+
+
+@pytest.mark.parametrize(
+    "seg", ["NSE_FUTURE", "NFO_FUT", "NFO_OPTION", "BFO_OPTION", "BSE_FUT", "NSE_OPT"]
+)
+def test_derivatives_run_the_extra_quarter_hour(seg):
+    assert hhmm(tu.order_entry_close_for_segment(seg)) == (15, 45)
+
+
+def test_an_index_contract_stops_at_the_cash_bell_on_its_own_expiry_day():
+    """Its unexpired siblings keep 15:45 — the exception is the contract
+    that is expiring, not the segment it trades in."""
+    assert hhmm(tu.order_entry_close_for_segment(IDX_OPT, expiring_index=True)) == (15, 30)
+    assert hhmm(tu.order_entry_close_for_segment(IDX_OPT, expiring_index=False)) == (15, 45)
+
+
+def test_the_cash_segments_are_part_of_the_group_they_split():
+    """If one fell out of INDIAN_EQUITY_FNO_SEGMENTS it would resolve to no
+    group at all, and a segment with no group has no gate — orders round the
+    clock, which is the failure this whole file exists to prevent."""
+    assert tu.NSE_BSE_CASH_SEGMENTS <= tu.INDIAN_EQUITY_FNO_SEGMENTS
+    for seg in tu.NSE_BSE_CASH_SEGMENTS:
+        assert tu.session_group_for_segment(seg) == "NSE_BSE"
+
+
+def test_the_gate_still_closes_after_the_last_order_is_accepted():
+    """The risk / rollover gate has to sit past the latest bell in the group.
+    Were it earlier, the enforcer would treat the session as over while the
+    validator was still taking orders."""
+    assert tu.NSE_BSE_CLOSE > tu.NSE_BSE_FNO_ENTRY_CLOSE
+    assert hhmm(tu.market_close_time_for_segment(STK_FUT)) == (16, 0)
+
+
+def test_mcx_is_untouched_by_the_nse_change():
+    assert hhmm(tu.order_entry_close_for_segment(MCX)) == hhmm(tu.mcx_session_end())
+
+
+@pytest.mark.parametrize("seg", [CRYPTO, FOREX])
+def test_the_round_the_clock_segments_still_have_no_bell(seg):
+    assert tu.order_entry_close_for_segment(seg) is None
+    assert tu.order_entry_close_for_segment(seg, expiring_index=True) is None
+
+
+def test_a_group_override_still_beats_every_one_of_these_rules():
+    """Deliberately blunt. An operator reaching for the override is
+    overriding the exchange, and a per-segment one would leave them unable to
+    say "everything stops now"."""
+    tu.set_session_overrides({"NSE_BSE": {"entry_close": "14:00"}})
+    for seg in (CASH, STK_FUT, IDX_OPT):
+        assert hhmm(tu.order_entry_close_for_segment(seg)) == (14, 0)
+    assert hhmm(tu.order_entry_close_for_segment(IDX_OPT, expiring_index=True)) == (14, 0)
+
+
+def test_the_validator_decides_the_expiry_exception_per_instrument():
+    """The segment string cannot carry it — the rule needs the underlying and
+    the expiry date, which only the instrument has."""
+    from app.services import order_validator
+
+    s = "".join(inspect.getsource(order_validator).split())
+    assert "expiring_index=_expiring_index" in s
+    assert "instrument.expiry==ist.date()" in s
+    assert "is_index_underlying(instrument.symbol)" in s
+
+
+@pytest.mark.parametrize(
+    ("symbol", "is_index"),
+    [
+        ("NIFTY26DEC24000CE", True),
+        ("BANKNIFTY26DECFUT", True),
+        ("FINNIFTY26DEC23000PE", True),
+        ("MIDCPNIFTY26DECFUT", True),
+        # BSE indices matter as much: `resolve_admin_row` folds SENSEX and
+        # BANKEX into the single BSE_OPT row, so the row cannot answer this
+        # and the clock has to ask the underlying directly.
+        ("SENSEX26DEC80000PE", True),
+        ("BANKEX26DECFUT", True),
+        ("RELIANCE26DECFUT", False),
+        ("TCS26DEC4000CE", False),
+        ("", False),
+        (None, False),
+    ],
+)
+def test_index_underlyings_are_recognised_on_both_exchanges(symbol, is_index):
+    from app.services.netting_service import is_index_underlying
+
+    assert is_index_underlying(symbol) is is_index
