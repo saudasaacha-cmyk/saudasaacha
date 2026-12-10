@@ -153,9 +153,17 @@ class Settings(BaseSettings):
     # per-symbol fast lane has its own budget server-side. 70 was below
     # what one screen now asks for — the instruments panel alone browses
     # 100 rows — so a user got "30 symbols will not stream" just for
-    # opening the Stocks tab. 150 covers that browse plus their watchlist
-    # and an open option chain on the same socket.
-    WS_MAX_SUBSCRIPTIONS_PER_CONN: int = 150
+    # opening the Stocks tab.
+    #
+    # Raised 150 → 500 when the browser stopped opening a socket per mounted
+    # panel. "On the same socket" used to be loose talk: each component
+    # holding the market-stream hook had its OWN connection and its own 150,
+    # so a tab's real ceiling was that times however many panels were open.
+    # Now one socket carries the union, and the number has to hold a browse,
+    # a watchlist, the positions list and an option chain at once. It is
+    # still far less per-user work than before — one handshake, one user
+    # read and one tick fan-out instead of ten.
+    WS_MAX_SUBSCRIPTIONS_PER_CONN: int = 500
 
     # ── JWT ──────────────────────────────────────────────────────────
     # Refresh-token TTL widened from 7 → 30 days so the mobile app keeps
