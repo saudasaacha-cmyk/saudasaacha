@@ -51,6 +51,13 @@ class Wallet(TimestampMixin):
     # DEPOSIT recovery branch in wallet_service.adjust.
     settlement_outstanding: Money = Field(default_factory=_zero)
 
+    # Running total the house has absorbed for this user under
+    # negative-balance protection. The counterpart to
+    # `settlement_outstanding`: a shortfall lands in exactly one of the
+    # two, never both. Admin-only — the user is never shown a figure they
+    # are not being asked to pay.
+    total_written_off: Money = Field(default_factory=_zero)
+
     total_deposits: Money = Field(default_factory=_zero)
     total_withdrawals: Money = Field(default_factory=_zero)
     total_brokerage: Money = Field(default_factory=_zero)

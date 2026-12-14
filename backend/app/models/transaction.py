@@ -42,6 +42,12 @@ class TransactionType(StrEnum):
     PNL_SHARING_RECEIPT = "PNL_SHARING_RECEIPT"
     SETTLEMENT_OUTSTANDING_BOOKED = "SETTLEMENT_OUTSTANDING_BOOKED"
     SETTLEMENT_OUTSTANDING_RECOVERY = "SETTLEMENT_OUTSTANDING_RECOVERY"
+    # The broker absorbing a shortfall instead of carrying it as a user
+    # debt — negative-balance protection. Same money as
+    # SETTLEMENT_OUTSTANDING_BOOKED, opposite owner: BOOKED says the user
+    # still owes it, WRITEOFF says the house ate it. Never recovered from
+    # a later deposit, and never shown on the user's side.
+    SETTLEMENT_WRITEOFF = "SETTLEMENT_WRITEOFF"
 
 
 class TransactionStatus(StrEnum):

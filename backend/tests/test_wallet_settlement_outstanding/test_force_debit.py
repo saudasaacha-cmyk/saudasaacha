@@ -24,7 +24,7 @@ async def test_force_debit_within_balance_no_outstanding(db, user, wallet):
 
 
 @pytest.mark.asyncio
-async def test_force_debit_exceeds_balance_books_outstanding(db, user, wallet):
+async def test_force_debit_exceeds_balance_books_outstanding(db, user, wallet, bills_the_user):
     """Debit > available_balance: balance floors at 0, excess goes to outstanding."""
     await wallet_service.force_debit(
         user_id=user.id,
@@ -38,7 +38,7 @@ async def test_force_debit_exceeds_balance_books_outstanding(db, user, wallet):
 
 
 @pytest.mark.asyncio
-async def test_force_debit_with_zero_balance_full_outstanding(db, user, wallet):
+async def test_force_debit_with_zero_balance_full_outstanding(db, user, wallet, bills_the_user):
     """Debit on an already-empty wallet: full amount goes to outstanding."""
     wallet.available_balance = Decimal128("0")
     await wallet.save()
@@ -55,7 +55,7 @@ async def test_force_debit_with_zero_balance_full_outstanding(db, user, wallet):
 
 
 @pytest.mark.asyncio
-async def test_force_debit_adds_to_existing_outstanding(db, user, wallet):
+async def test_force_debit_adds_to_existing_outstanding(db, user, wallet, bills_the_user):
     """Second force_debit when outstanding already exists: stacks up."""
     wallet.available_balance = Decimal128("0")
     wallet.settlement_outstanding = Decimal128("200")
@@ -73,7 +73,7 @@ async def test_force_debit_adds_to_existing_outstanding(db, user, wallet):
 
 
 @pytest.mark.asyncio
-async def test_force_debit_writes_two_transactions_when_partial(db, user, wallet):
+async def test_force_debit_writes_two_transactions_when_partial(db, user, wallet, bills_the_user):
     """When debit splits across balance + outstanding, expect TWO wallet
     transactions: one for the balance debit, one for the SETTLEMENT_OUTSTANDING_BOOKED."""
     await wallet_service.force_debit(

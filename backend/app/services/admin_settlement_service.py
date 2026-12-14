@@ -3,6 +3,7 @@
 B-book formula::
 
     net_house_pnl = gross_user_loss - gross_user_profit + total_brokerage
+                    - written_off
     sub_admin_share = (pnl_share_pct / 100) * net_house_pnl
 
 Where:
@@ -11,6 +12,13 @@ Where:
 - gross_user_profit = sum of positive `Position.realized_pnl`.
 - total_brokerage = sum of |amount| in `WalletTransaction` rows of type
   ``BROKERAGE`` for the same users in the same window.
+- written_off = sum of |amount| in ``SETTLEMENT_WRITEOFF`` rows for the same
+  users and window — the part of `gross_user_loss` that exceeded the user's
+  wallet and was absorbed by the house instead of billed to them.
+
+  Without this term the formula counted the same rupees twice: as collected
+  profit here AND as a debt on the user's wallet. Both could not be true, and
+  the house was paying sub-admin shares on money that never arrived.
 
 USD-quoted segments (crypto / forex / metals / energy) are converted to INR
 using ``Position.open_usd_inr_rate`` snapshot when present (the same logic
@@ -145,6 +153,7 @@ async def compute_settlement(
     gross_loss = Decimal("0")
     gross_profit = Decimal("0")
     brokerage = Decimal("0")
+    written_off = Decimal("0")
 
     if user_ids:
         # Positions closed within the week
@@ -173,7 +182,20 @@ async def compute_settlement(
         for t in broker_txns:
             brokerage += abs(to_decimal(t.amount))
 
-    net_house = gross_loss - gross_profit + brokerage
+        # Shortfall the house absorbed in the same window. It is already
+        # inside `gross_loss` (the position realised it in full); this is
+        # the slice of it that never reached the wallet.
+        writeoff_txns = await WalletTransaction.find(
+            {
+                "user_id": {"$in": user_ids},
+                "transaction_type": TransactionType.SETTLEMENT_WRITEOFF.value,
+                "created_at": {"$gte": period_start_utc, "$lte": period_end_utc},
+            }
+        ).to_list()
+        for t in writeoff_txns:
+            written_off += abs(to_decimal(t.amount))
+
+    net_house = gross_loss - gross_profit + brokerage - written_off
     pct = to_decimal(sa.pnl_share_pct) if sa.pnl_share_pct is not None else Decimal("0")
     share = (pct / Decimal("100")) * net_house
 
@@ -188,6 +210,7 @@ async def compute_settlement(
     existing.gross_user_loss_inr = to_decimal128(gross_loss)
     existing.gross_user_profit_inr = to_decimal128(gross_profit)
     existing.total_brokerage_inr = to_decimal128(brokerage)
+    existing.written_off_inr = to_decimal128(written_off)
     existing.net_house_pnl_inr = to_decimal128(net_house)
     existing.pnl_share_pct_snapshot = to_decimal128(pct)
     existing.sub_admin_share_inr = to_decimal128(share)
@@ -205,6 +228,7 @@ async def compute_settlement(
             "gross_user_loss_inr": str(gross_loss),
             "gross_user_profit_inr": str(gross_profit),
             "total_brokerage_inr": str(brokerage),
+            "written_off_inr": str(written_off),
             "net_house_pnl_inr": str(net_house),
             "pnl_share_pct": str(pct),
             "sub_admin_share_inr": str(share),

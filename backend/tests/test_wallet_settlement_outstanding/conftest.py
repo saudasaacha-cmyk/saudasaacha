@@ -10,6 +10,7 @@ from app.core.config import settings
 from app.models.transaction import WalletTransaction
 from app.models.user import User, UserRole, UserStatus
 from app.models.wallet import Wallet
+from app.services import wallet_service
 
 
 @pytest_asyncio.fixture(scope="function")
@@ -48,3 +49,19 @@ async def wallet(db, user) -> Wallet:
     )
     await w.insert()
     return w
+
+
+@pytest.fixture
+def bills_the_user(monkeypatch):
+    """Select the legacy mode: a shortfall stays a debt the user owes.
+
+    Negative-balance protection is the default now — the house absorbs the
+    shortfall and `settlement_outstanding` stays at 0 — so every test that
+    asserts a user-owed balance has to say so explicitly. The protection
+    itself is covered in test_writeoff.py.
+    """
+
+    async def _off() -> bool:
+        return False
+
+    monkeypatch.setattr(wallet_service, "is_settlement_writeoff_on", _off)

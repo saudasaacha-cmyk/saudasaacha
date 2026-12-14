@@ -12,7 +12,7 @@ from app.services import wallet_service
 
 @pytest.mark.asyncio
 async def test_squareoff_with_insufficient_balance_books_outstanding(
-    db, user, wallet
+    db, user, wallet, bills_the_user
 ):
     """Direct unit test of the force_debit fallback when adjust would raise.
     Verifies that force_debit's split-debit produces the right wallet state."""

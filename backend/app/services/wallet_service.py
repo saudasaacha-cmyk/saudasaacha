@@ -20,6 +20,7 @@ from pymongo import ReturnDocument
 
 from app.core.exceptions import InsufficientFundsError, NotFoundError
 from app.core.redis_client import publish
+from app.models.platform_setting import PlatformSetting
 from app.models.transaction import (
     TransactionStatus,
     TransactionType,
@@ -136,6 +137,32 @@ def _balance_total(w: Wallet) -> Decimal:
     return add(w.available_balance, w.credit_limit)
 
 
+# Negative-balance protection. ON by default — the house absorbs a shortfall
+# instead of carrying it as a user debt, which is what the operator asked for
+# and what regulated brokers call negative-balance protection. An admin can
+# set this PlatformSetting to False to go back to billing the user, without a
+# code change. Read errors default to ON, matching the documented default.
+#
+# It changes WHO owns the shortfall, never WHETHER it is recorded: the ledger
+# row is written either way, and `Wallet.total_written_off` carries the
+# running total so the house can see what protection costs it.
+SETTLEMENT_WRITEOFF_KEY = "settlement.auto_writeoff"
+
+
+async def is_settlement_writeoff_on() -> bool:
+    """Does the house absorb shortfalls instead of billing the user?"""
+    try:
+        row = await PlatformSetting.find_one(
+            PlatformSetting.setting_key == SETTLEMENT_WRITEOFF_KEY
+        )
+        if row is None or row.setting_value is None:
+            return True
+        return str(row.setting_value).strip().lower() not in ("false", "0", "no", "off")
+    except Exception:
+        logger.exception("settlement_writeoff_flag_read_failed")
+        return True
+
+
 async def adjust(
     user_id: str | PydanticObjectId,
     amount: Decimal | float | int | str,
@@ -190,6 +217,9 @@ async def adjust(
         # NEVER accidentally allow negative balances on a transient
         # Mongo hiccup. Safer to over-restrict than over-permit.
         auto_settlement_on = True
+
+    # Who owns a shortfall this call books. Read once, same reason.
+    writeoff_on = await is_settlement_writeoff_on()
 
     # ── Bonus credit absorbs the OVERFLOW past real balance ────────────
     # (Bonus Management, gated by BONUSES_ENABLED. Deposit-first, per the
@@ -283,9 +313,16 @@ async def adjust(
             "version": (w.version or 0) + 1,
         }
         if settlement_booked > ZERO:
-            set_fields["settlement_outstanding"] = to_decimal128(
-                add(to_decimal(w.settlement_outstanding), settlement_booked)
-            )
+            # A shortfall lands in exactly one of the two, never both:
+            # written off (house eats it) or outstanding (user owes it).
+            if writeoff_on:
+                set_fields["total_written_off"] = to_decimal128(
+                    add(to_decimal(w.total_written_off), settlement_booked)
+                )
+            else:
+                set_fields["settlement_outstanding"] = to_decimal128(
+                    add(to_decimal(w.settlement_outstanding), settlement_booked)
+                )
         if transaction_type == TransactionType.DEPOSIT:
             set_fields["total_deposits"] = to_decimal128(add(w.total_deposits, amt))
         elif transaction_type == TransactionType.WITHDRAWAL:
@@ -359,14 +396,19 @@ async def adjust(
     if settlement_booked > ZERO:
         settlement_txn = WalletTransaction(
             user_id=PydanticObjectId(user_id),
-            transaction_type=TransactionType.SETTLEMENT_OUTSTANDING_BOOKED,
+            transaction_type=(
+                TransactionType.SETTLEMENT_WRITEOFF
+                if writeoff_on
+                else TransactionType.SETTLEMENT_OUTSTANDING_BOOKED
+            ),
             amount=Decimal128(str(-settlement_booked)),
             balance_before=Decimal128(str(after)),
             balance_after=Decimal128(str(after)),
             reference_type=reference_type,
             reference_id=reference_id,
             narration=(
-                f"{narration} — shortfall ₹{settlement_booked} booked to settlement"
+                f"{narration} — shortfall ₹{settlement_booked} "
+                + ("absorbed by the house" if writeoff_on else "booked to settlement")
             ),
             status=TransactionStatus.COMPLETED,
             created_by=PydanticObjectId(actor_id) if actor_id else None,
@@ -763,6 +805,8 @@ async def force_debit(
     except Exception:
         auto_settlement_on = True
 
+    writeoff_on = await is_settlement_writeoff_on()
+
     # ── Bonus credit absorbs the overflow past real balance ────────────
     # (Bonus Management, gated by BONUSES_ENABLED. Deposit-first: on a stop-out
     # PNL force-close the real balance is spent first; the overflow past zero is
@@ -814,7 +858,14 @@ async def force_debit(
             from_balance = min(before, amt) if before > ZERO else ZERO
             overflow = amt - from_balance
             new_balance = before - from_balance
-            new_outstanding = add(to_decimal(w.settlement_outstanding), overflow)
+            # Written off (house eats it) or outstanding (user owes it) —
+            # one or the other, never both.
+            if writeoff_on:
+                new_outstanding = to_decimal(w.settlement_outstanding)
+                new_written_off = add(to_decimal(w.total_written_off), overflow)
+            else:
+                new_outstanding = add(to_decimal(w.settlement_outstanding), overflow)
+                new_written_off = to_decimal(w.total_written_off)
         else:
             # Manual mode: full magnitude hits available, no settlement
             # booking. The pending SettlementRequest captures the gap.
@@ -822,6 +873,7 @@ async def force_debit(
             overflow = ZERO
             new_balance = before - amt  # may go negative
             new_outstanding = to_decimal(w.settlement_outstanding)
+            new_written_off = to_decimal(w.total_written_off)
 
         updated = await Wallet.get_motor_collection().find_one_and_update(
             {"_id": w.id, "version": w.version},
@@ -829,6 +881,7 @@ async def force_debit(
                 "$set": {
                     "available_balance": to_decimal128(new_balance),
                     "settlement_outstanding": to_decimal128(new_outstanding),
+                    "total_written_off": to_decimal128(new_written_off),
                     "version": (w.version or 0) + 1,
                 }
             },
@@ -863,13 +916,25 @@ async def force_debit(
     if overflow > ZERO:
         outstanding_tx = WalletTransaction(
             user_id=PydanticObjectId(user_id),
-            transaction_type=TransactionType.SETTLEMENT_OUTSTANDING_BOOKED,
+            transaction_type=(
+                TransactionType.SETTLEMENT_WRITEOFF
+                if writeoff_on
+                else TransactionType.SETTLEMENT_OUTSTANDING_BOOKED
+            ),
             amount=Decimal128(str(-overflow)),
             balance_before=Decimal128(str(new_balance)),
             balance_after=Decimal128(str(new_balance)),
             reference_type=reference_type,
             reference_id=reference_id,
-            narration=f"{narration} (shortfall booked to outstanding)",
+            narration=(
+                f"{narration} ("
+                + (
+                    "shortfall absorbed by the house"
+                    if writeoff_on
+                    else "shortfall booked to outstanding"
+                )
+                + ")"
+            ),
             status=TransactionStatus.COMPLETED,
             created_by=PydanticObjectId(actor_id) if actor_id else None,
         )

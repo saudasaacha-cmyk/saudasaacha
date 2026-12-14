@@ -34,7 +34,11 @@ class AdminSettlement(TimestampMixin):
     gross_user_loss_inr: Decimal128 = Decimal128("0")     # positive
     gross_user_profit_inr: Decimal128 = Decimal128("0")   # positive
     total_brokerage_inr: Decimal128 = Decimal128("0")
-    net_house_pnl_inr: Decimal128 = Decimal128("0")       # loss - profit + brokerage
+    # Loss the house booked but never collected — the shortfall it absorbed
+    # under negative-balance protection. Subtracted from net_house_pnl
+    # because a share must not be paid on money that never arrived.
+    written_off_inr: Decimal128 = Decimal128("0")
+    net_house_pnl_inr: Decimal128 = Decimal128("0")       # loss - profit + brokerage - written off
 
     pnl_share_pct_snapshot: Decimal128 = Decimal128("0")  # frozen at compute time
     sub_admin_share_inr: Decimal128 = Decimal128("0")     # pct * net_house
