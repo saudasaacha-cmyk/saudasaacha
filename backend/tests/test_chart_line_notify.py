@@ -34,6 +34,7 @@ from __future__ import annotations
 import ast
 import inspect
 import textwrap
+from datetime import timedelta
 from types import SimpleNamespace
 
 from beanie import PydanticObjectId
@@ -48,6 +49,7 @@ from app.services.chart_level_service import (
     notify_levels_changed,
     save_levels,
 )
+from app.utils.time_utils import now_utc
 
 ADMIN_A = PydanticObjectId()
 ADMIN_OTHER = PydanticObjectId()
@@ -60,6 +62,8 @@ BROKER_B_KEY = (None, str(BROKER_B))
 
 GOLD, NIFTY = "GOLD", "NIFTY"
 
+_NOW = now_utc()
+
 
 def _user(*, admin=None, broker=None, ancestry=()):
     return SimpleNamespace(
@@ -70,9 +74,18 @@ def _user(*, admin=None, broker=None, ancestry=()):
 
 
 def _reaches(user, own_key, tokens=(GOLD,), *, holders=(), vis=None):
-    return _change_reaches(
-        _owner_cascade(user), own_key, set(tokens), set(holders), vis or {}
-    )
+    """`holders` takes (key, token) or (key, token, age_sec).
+
+    Shadowing is a question of which row is NEWER, so the fixture has to be
+    able to say. A bare (key, token) means "written in the same instant as
+    every other bare one", which is what the tests that only care about WHO
+    holds a row want — ordering then plays no part.
+    """
+    at = {}
+    for h in holders:
+        key, token, age = h if len(h) == 3 else (*h, 0)
+        at[(key, token)] = _NOW - timedelta(seconds=age)
+    return _change_reaches(_owner_cascade(user), own_key, set(tokens), at, vis or {})
 
 
 # ── the rule the operator asked for ──────────────────────────────────
@@ -109,11 +122,27 @@ def test_a_broker_change_reaches_only_that_brokers_subtree():
 
 
 # ── per-instrument, which is the part that was wrong ─────────────────
-def test_an_override_on_the_same_instrument_does_mute_it():
-    """Admin A holds GOLD. The super admin edits GOLD. This user keeps
-    drawing A's line, so telling them it changed would be false."""
+def test_an_override_mutes_only_while_it_is_the_newer_row():
+    """Admin A holds GOLD and the super admin edits GOLD too — so whether this
+    user hears about it is now a question of WHICH row they end up drawing.
+
+    This used to assert a flat False on the reasoning that "this user keeps
+    drawing A's line". That stopped being true: resolution is recency-first, so
+    the super admin's fresh upload wins until A uploads again, and a silent
+    notification would then be the wrong half of the pair.
+    """
     user = _user(admin=ADMIN_A)
-    assert _reaches(user, SUPER_KEY, (GOLD,), holders=[(ADMIN_A_KEY, GOLD)]) is False
+    # A uploaded a minute ago, the super admin just now → the chart moves.
+    assert _reaches(
+        user, SUPER_KEY, (GOLD,),
+        holders=[(ADMIN_A_KEY, GOLD, 60), (SUPER_KEY, GOLD, 0)],
+    ) is True
+    # A uploaded after the super admin → A's line still wins, stay quiet.
+    assert _reaches(
+        user, SUPER_KEY, (GOLD,),
+        holders=[(ADMIN_A_KEY, GOLD, 0), (SUPER_KEY, GOLD, 60)],
+    ) is False
+    # A editing their own row always reaches their own pool.
     assert _reaches(user, ADMIN_A_KEY, (GOLD,), holders=[(ADMIN_A_KEY, GOLD)]) is True
 
 
@@ -133,20 +162,36 @@ def test_a_mixed_sheet_reaches_anyone_one_instrument_got_through():
     this user, their chart moved and they hear about it once."""
     user = _user(admin=ADMIN_A)
     assert _reaches(user, SUPER_KEY, (GOLD, NIFTY), holders=[(ADMIN_A_KEY, GOLD)]) is True
+    # Both instruments overridden AND both overrides newer than this upload —
+    # only then does the sheet reach nobody.
     assert (
         _reaches(
             user,
             SUPER_KEY,
             (GOLD, NIFTY),
-            holders=[(ADMIN_A_KEY, GOLD), (ADMIN_A_KEY, NIFTY)],
+            holders=[
+                (ADMIN_A_KEY, GOLD, 0),
+                (ADMIN_A_KEY, NIFTY, 0),
+                (SUPER_KEY, GOLD, 60),
+                (SUPER_KEY, NIFTY, 60),
+            ],
         )
         is False
     )
 
 
-def test_a_brokers_own_row_shadows_their_admins_change_for_that_instrument():
+def test_a_brokers_own_row_shadows_their_admin_only_while_it_is_newer():
+    """Same rule one tier down — the operator asked for it at every tier, not
+    just under the super admin."""
     user = _user(admin=ADMIN_A, broker=BROKER_B, ancestry=(BROKER_B,))
-    assert _reaches(user, ADMIN_A_KEY, (GOLD,), holders=[(BROKER_B_KEY, GOLD)]) is False
+    assert _reaches(
+        user, ADMIN_A_KEY, (GOLD,),
+        holders=[(BROKER_B_KEY, GOLD, 0), (ADMIN_A_KEY, GOLD, 60)],
+    ) is False
+    assert _reaches(
+        user, ADMIN_A_KEY, (GOLD,),
+        holders=[(BROKER_B_KEY, GOLD, 60), (ADMIN_A_KEY, GOLD, 0)],
+    ) is True
     assert _reaches(user, ADMIN_A_KEY, (NIFTY,), holders=[(BROKER_B_KEY, GOLD)]) is True
     assert _reaches(user, BROKER_B_KEY, (GOLD,), holders=[(BROKER_B_KEY, GOLD)]) is True
 

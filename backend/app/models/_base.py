@@ -23,9 +23,18 @@ class StrEnum(str, Enum):
 
 
 class TimestampMixin(Document):
-    """Adds auto-managed created_at / updated_at to any document.
+    """Adds created_at / updated_at to any document.
 
-    Beanie's `before_event` hooks (Insert/Update/Save) refresh `updated_at`.
+    NOT auto-managed, despite what this docstring claimed for a long time:
+    there are no `before_event` hooks here, and `save()` leaves `updated_at`
+    exactly as it was in memory. Only `save_changes()` below stamps it — and
+    that needs `use_state_management`, which a subclass declaring its own
+    `class Settings` silently drops, so `save_changes()` then raises
+    `StateManagementIsTurnedOff`.
+
+    So: if you compare `updated_at` to decide anything, set it yourself
+    (`doc.updated_at = now_utc()`) before saving. `chart_level_service`
+    resolves whose chart lines win by this field and does exactly that.
     """
 
     created_at: datetime = Field(default_factory=now_utc)

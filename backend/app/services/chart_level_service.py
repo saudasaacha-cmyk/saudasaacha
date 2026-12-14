@@ -836,6 +836,13 @@ async def _upsert(
     doc.segment = str(inst.segment)
     doc.levels = entries
     doc.trend = trend
+    # Stamped by hand: `save()` does NOT touch `updated_at` (TimestampMixin's
+    # docstring claims before_event hooks that were never written, and this
+    # model's own Settings shadows the mixin's, so `save_changes()` — the one
+    # place that does stamp it — raises StateManagementIsTurnedOff here).
+    # `resolve_for_user` decides whose lines win by this field, so a stale one
+    # silently freezes a tier's levels forever.
+    doc.updated_at = now_utc()
     await doc.save()
     # A trend with no lines is a legitimate row, but it is not an "updated
     # lines" one — report it as cleared so the count still adds up.
@@ -1273,9 +1280,19 @@ async def set_visibility_for(
 
 
 async def resolve_for_user(user: User, token: str) -> dict[str, Any]:
-    """What the USER's chart should draw for `token`: the lines and the
-    trend. Closest owner in the cascade wins — identical ordering to
-    ``crypto_config_service.resolve_for_user``."""
+    """What the USER's chart should draw for `token`: the lines and the trend.
+
+    The most RECENTLY uploaded row in the cascade wins, not the closest owner.
+    Operator's rule: a super admin's new upload has to reach everyone,
+    INCLUDING tiers that had already set their own — and then stop winning the
+    moment that tier uploads again. Closest-wins cannot express the first
+    half; an admin's year-old row shadowed the platform's new one forever,
+    which is the whole complaint.
+
+    Ties fall back to closest-wins, so rows written in the same instant behave
+    exactly as the old resolver did. This now differs DELIBERATELY from
+    ``crypto_config_service.resolve_for_user``, which this used to mirror.
+    """
     if not await visibility_for_user(user):
         return {"levels": [], "trend": None}
     tried = _owner_cascade(user)
@@ -1296,7 +1313,13 @@ async def resolve_for_user(user: User, token: str) -> dict[str, Any]:
     # its own row still overrides the family's.
     root = root_token_for(inst) if inst is not None else None
 
-    for f in tried:
+    # (updated_at, -depth) picks the newest row, then the closest on a tie.
+    # Every owner is consulted now instead of stopping at the first hit, which
+    # is one extra query per tier above the winner — the cascade is at most a
+    # handful deep and this is already a per-chart-open read.
+    best: tuple[datetime, int] | None = None
+    best_doc: ChartLevel | None = None
+    for depth, f in enumerate(tried):
         for match in (In(ChartLevel.token, list(tokens)),) + (
             (ChartLevel.token == root,) if root else ()
         ):
@@ -1306,9 +1329,16 @@ async def resolve_for_user(user: User, token: str) -> dict[str, Any]:
                 match,
             )
             if doc is not None and (doc.levels or doc.trend):
-                full = to_dict(doc, inst.tick_size if inst else None)
-                return {"levels": full["levels"], "trend": full["trend"]}
-    return {"levels": [], "trend": None}
+                rank = (doc.updated_at, -depth)
+                if best is None or rank > best:
+                    best, best_doc = rank, doc
+                # An exact-token row beats the family's root row WITHIN this
+                # owner — unchanged. Only the ACROSS-owner rule moved.
+                break
+    if best_doc is None:
+        return {"levels": [], "trend": None}
+    full = to_dict(best_doc, inst.tick_size if inst else None)
+    return {"levels": full["levels"], "trend": full["trend"]}
 
 
 # ── "the lines changed" fan-out ──────────────────────────────────────
@@ -1348,24 +1378,37 @@ def _owner_key(f: dict[str, PydanticObjectId | None]) -> tuple[str | None, str |
     return (str(a) if a else None, str(b) if b else None)
 
 
-async def _holders_of(tokens: set[str]) -> set[tuple[tuple[str | None, str | None], str]]:
-    """`{(owner_key, token)}` for the instruments that just changed.
+async def _holders_of(
+    tokens: set[str],
+) -> dict[tuple[tuple[str | None, str | None], str], datetime]:
+    """`{(owner_key, token): updated_at}` for the instruments that just changed.
+
+    Carries the timestamp, not just presence, because shadowing is a question
+    of which row is NEWER now — `_change_reaches` has to ask the same question
+    `resolve_for_user` does. The two drifting apart is the exact bug this file
+    already recorded once.
 
     Scoped to `tokens` on purpose — see the note above. Asking "does this
     owner hold ANY rows" is a different and much broader question than the
-    one closest-wins actually answers.
+    one resolution actually answers.
     """
-    out: set[tuple[tuple[str | None, str | None], str]] = set()
+    out: dict[tuple[tuple[str | None, str | None], str], datetime] = {}
     if not tokens:
         return out
     async for r in ChartLevel.get_motor_collection().aggregate(
         [
             {"$match": {"token": {"$in": sorted(tokens)}}},
-            {"$group": {"_id": {"a": "$owner_admin_id", "b": "$owner_broker_id", "t": "$token"}}},
+            {
+                "$group": {
+                    "_id": {"a": "$owner_admin_id", "b": "$owner_broker_id", "t": "$token"},
+                    "updated_at": {"$max": "$updated_at"},
+                }
+            },
         ]
     ):
         k = r["_id"]
-        out.add((_owner_key({"owner_admin_id": k["a"], "owner_broker_id": k["b"]}), k["t"]))
+        key = (_owner_key({"owner_admin_id": k["a"], "owner_broker_id": k["b"]}), k["t"])
+        out[key] = r["updated_at"]
     return out
 
 
@@ -1373,16 +1416,24 @@ def _change_reaches(
     chain: list[dict[str, PydanticObjectId | None]],
     own_key: tuple[str | None, str | None],
     tokens: set[str],
-    holders: set[tuple[tuple[str | None, str | None], str]],
+    holders: dict[tuple[tuple[str | None, str | None], str], datetime],
     vis_rows: dict[tuple[str | None, str | None], ChartLevelVisibility],
 ) -> bool:
     """Did a change by `own_key` to `tokens` alter what this user's chart draws?
 
-    True when at least ONE changed instrument reaches them. Per instrument,
-    a nearer tier holding a row for THAT instrument shadows the actor — the
-    slice stops before the actor's own key, so "I cleared my last row" still
-    reaches the people who were reading it. A user with lines switched off
-    hears nothing, having nothing to see.
+    True when at least ONE changed instrument reaches them. Per instrument, a
+    nearer tier shadows the actor only when its row for THAT instrument is
+    NEWER — matching `resolve_for_user`, where recency outranks proximity. A
+    nearer tier sitting on an older row no longer hides the change, because it
+    no longer hides the lines either; under the old presence-only test a super
+    admin's upload was reported as reaching nobody while the chart did change.
+
+    When the actor has no row left for a token — they just cleared their last
+    one — there is no timestamp to compare, so presence alone decides, which is
+    what the whole function used to do. That keeps "I cleared my last row"
+    reaching the people who were reading it.
+
+    A user with lines switched off hears nothing, having nothing to see.
     """
     keys = [_owner_key(f) for f in chain]
     if own_key not in keys:
@@ -1391,10 +1442,16 @@ def _change_reaches(
     if not shown:
         return False
     nearer = keys[: keys.index(own_key)]
-    return any(
-        not any((k, token) in holders for k in nearer)
-        for token in tokens
-    )
+
+    def _shadowed(token: str) -> bool:
+        own_ts = holders.get((own_key, token))
+        if own_ts is None:
+            return any((k, token) in holders for k in nearer)
+        return any(
+            (ts := holders.get((k, token))) is not None and ts > own_ts for k in nearer
+        )
+
+    return any(not _shadowed(token) for token in tokens)
 
 
 async def notify_levels_changed(actor: User, tokens: set[str] | list[str]) -> int:
