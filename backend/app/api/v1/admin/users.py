@@ -65,6 +65,7 @@ def _ser(u: User, *, reveal: bool = False) -> dict:
         "parent_id": str(u.parent_id) if u.parent_id else None,
         "two_fa_enabled": u.two_fa_enabled,
         "last_login_at": u.last_login_at,
+        "last_login_user_agent": u.last_login_user_agent,
         "created_at": u.created_at,
         # Owner badge fodder — the Users table renders "Self" or
         # "Broker: <name>" / "Admin: <name>" based on these.
@@ -367,6 +368,7 @@ async def list_online_users(
                 "last_login_at": u.last_login_at.isoformat()
                 if u.last_login_at
                 else None,
+                "last_login_user_agent": u.last_login_user_agent,
             }
         )
     out.sort(key=lambda r: r["online_since"] or 0, reverse=True)

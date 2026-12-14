@@ -198,7 +198,7 @@ async def authenticate(
     # write is the only one that MUST land before we return (otherwise the
     # next request can't refresh); the session/audit row and user.save are
     # nice-to-have audit metadata.
-    user.record_successful_login(ip)
+    user.record_successful_login(ip, user_agent)
     await asyncio.gather(
         cache_set(
             refresh_jti_key(str(user.id), jti),

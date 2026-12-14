@@ -3,7 +3,9 @@
 import { useMemo, useState } from "react";
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
-import { Download, Plus, Search, TrendingDown, TrendingUp } from "lucide-react";
+import { Apple, Bot, Download, Monitor, Plus, Search, TrendingDown, TrendingUp } from "lucide-react";
+
+import { deviceKind, shortDevice } from "@/lib/device";
 import { UsersAPI } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -146,6 +148,36 @@ export default function AdminUsersPage() {
       render: (r) => (
         <span className="text-xs text-muted-foreground">{r.mobile || "—"}</span>
       ),
+    },
+    // What they last logged in FROM. The backend stores the raw User-Agent
+    // and `deviceKind` reads it at render, so a change to the mobile build's
+    // UA needs no migration and cannot leave this disagreeing with the Audit
+    // log, which classifies through the same module.
+    //
+    // Icon shape alone carries iPhone-vs-Android: the theme's emerald is
+    // buy/profit everywhere else in this app, and borrowing it for "Android"
+    // in a money table invites exactly the wrong glance. Precise string is in
+    // the tooltip.
+    {
+      key: "device",
+      header: "Device",
+      render: (r) => {
+        const kind = deviceKind(r.last_login_user_agent);
+        if (!kind) {
+          return (
+            <span className="text-xs text-muted-foreground" title="Never logged in">
+              —
+            </span>
+          );
+        }
+        const Icon = kind === "ios" ? Apple : kind === "android" ? Bot : Monitor;
+        const label = shortDevice(r.last_login_user_agent);
+        return (
+          <span title={label} aria-label={label} role="img">
+            <Icon className="size-4 text-muted-foreground" aria-hidden="true" />
+          </span>
+        );
+      },
     },
     {
       key: "owner",

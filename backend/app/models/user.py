@@ -281,6 +281,13 @@ class User(TimestampMixin):
     # Login telemetry
     last_login_at: datetime | None = None
     last_login_ip: str | None = None
+    # Raw User-Agent of the most recent login, classified at RENDER time by
+    # `shortDevice()` in the admin bundle — the Users table turns it into an
+    # Apple / Android / browser icon. Stored raw on purpose: that function
+    # already knows the branded mobile token, and a second copy of the rule
+    # here (in another language) would drift the first time the app's UA
+    # changes. Raw also keeps the full string available for support.
+    last_login_user_agent: str | None = None
     # First approved deposit — stamped once by the deposit-approval path when
     # BONUSES_ENABLED, so the bonus engine can tell FIRST_DEPOSIT from RELOAD.
     first_deposit_at: datetime | None = None
@@ -540,9 +547,14 @@ class User(TimestampMixin):
             UserRole.DEALER,
         }
 
-    def record_successful_login(self, ip: str) -> None:
+    def record_successful_login(self, ip: str, user_agent: str | None = None) -> None:
         self.last_login_at = now_utc()
         self.last_login_ip = ip
+        # Optional so the one existing caller, and any test, keeps working if
+        # it has no UA to hand; a login without one simply leaves the last
+        # known device in place rather than blanking it.
+        if user_agent:
+            self.last_login_user_agent = user_agent[:512]
         self.failed_login_count = 0
         self.locked_until = None
 

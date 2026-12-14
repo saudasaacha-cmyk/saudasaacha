@@ -7,6 +7,7 @@ import { Search as SearchIcon } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { X as XIcon } from "lucide-react";
 import { SettingsAPI, UsersAPI } from "@/lib/api";
+import { shortDevice } from "@/lib/device";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { PageHeader } from "@/components/common/PageHeader";
@@ -490,42 +491,6 @@ function AuditLogsInner() {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
-
-/** Lightweight UA → "Chrome on macOS" style summariser. The Device column
- *  just needs a glance-readable hint, not a perfect parse — so no
- *  `ua-parser-js` dep. Picks "iOS app" / "Android app" for our mobile
- *  bundle, otherwise browser-on-OS. */
-function shortDevice(ua: string | null | undefined): string {
-  if (!ua) return "—";
-  const s = ua;
-  // One brand only. The retired token was kept while it was unclear
-  // whether APKs built under the old name were in the wild; they are
-  // not — no mobile build has shipped yet. The FIRST one must send a
-  // user-agent matching this, or every install here reads as "browser".
-  if (
-    /RizingBull[-\s]?Mobile/i.test(s) ||
-    /rizingbull.+(Capacitor|Cordova)/i.test(s)
-  ) {
-    if (/iPhone|iPad|iOS/i.test(s)) return "iOS app";
-    if (/Android/i.test(s)) return "Android app";
-    return "Mobile app";
-  }
-  const browser =
-    /Edg\//.test(s) ? "Edge" :
-    /Chrome\//.test(s) && !/Chromium/.test(s) ? "Chrome" :
-    /Firefox\//.test(s) ? "Firefox" :
-    /Safari\//.test(s) ? "Safari" :
-    /OPR\//.test(s) ? "Opera" :
-    "Browser";
-  const os =
-    /iPhone|iPad/.test(s) ? "iOS" :
-    /Android/.test(s) ? "Android" :
-    /Mac OS X|Macintosh/.test(s) ? "macOS" :
-    /Windows/.test(s) ? "Windows" :
-    /Linux/.test(s) ? "Linux" :
-    "";
-  return os ? `${browser} on ${os}` : browser;
-}
 
 /** The account an audit row is ABOUT — target if the action was performed
  *  on someone (admin edits/deletes a user's trade), else the actor (the

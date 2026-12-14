@@ -68,6 +68,7 @@ def test_the_admin_serializer_masks_both_columns():
         last_transferred_at=None,
         last_transferred_by=None,
         last_login_at=None,
+        last_login_user_agent=None,
         created_at=None,
         two_fa_enabled=False,
         is_demo=False,
