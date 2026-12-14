@@ -101,7 +101,10 @@ async def _aggregate_for_users(
     total_unrealized = sum(_d(p.unrealized_pnl) for p in open_positions)
     open_count = len(open_positions)
     total_equity = total_balance + total_unrealized
-    total_settlement = sum(_d(w.settlement_outstanding) for w in wallets)
+    # What negative-balance protection has cost the house for this pool.
+    # Was `settlement_outstanding` (a debt the user owed) — that figure is
+    # frozen at 0 now; see wallet_service.is_settlement_writeoff_on.
+    total_written_off = sum(_d(w.total_written_off) for w in wallets)
 
     if is_lifetime:
         deposits = sum(_d(w.total_deposits) for w in wallets)
@@ -185,7 +188,7 @@ async def _aggregate_for_users(
         "balance": round(total_balance, 2),
         "equity": round(total_equity, 2),
         "open_positions": open_count,
-        "settlement_outstanding": round(total_settlement, 2),
+        "written_off": round(total_written_off, 2),
         "user_count": len(user_ids),
     }
 
@@ -197,7 +200,7 @@ def _empty() -> dict[str, Any]:
         "brokerage": 0, "total_trades": 0, "profit_trades": 0,
         "loss_trades": 0, "win_rate": 0, "volume": 0,
         "balance": 0, "equity": 0, "open_positions": 0,
-        "settlement_outstanding": 0, "user_count": 0,
+        "written_off": 0, "user_count": 0,
     }
 
 

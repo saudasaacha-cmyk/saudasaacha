@@ -1582,7 +1582,7 @@ export type AccountEntity = {
   balance: number;
   equity: number;
   open_positions: number;
-  settlement_outstanding: number;
+  written_off: number;
   user_count: number;
 };
 
@@ -1607,7 +1607,7 @@ export type BrokerTotals = {
   net_client_pnl: string;
   net_client_bkg: string;
   total_of_both: string;
-  settlement: string;
+  written_off: string;
   actual_pnl: string;
   sharing_pnl: string;
   sharing_bkg: string;
@@ -1627,8 +1627,7 @@ export type EntityUserRow = {
   net_pnl: string;
   net_bkg: string;
   total_pnl: string;
-  settlement: string;
-  pnl_minus_settlement: string;
+  written_off: string;
 };
 
 export type EntityUsersResponse = {

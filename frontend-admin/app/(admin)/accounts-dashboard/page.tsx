@@ -64,7 +64,7 @@ function downloadCSV(entities: AccountEntity[], grandTotal?: AccountEntity) {
     "Name", "Role", "Users", "Deposits", "Withdrawals", "Net Deposit",
     "Realized P&L", "Unrealized P&L", "Net P&L", "Brokerage",
     "Total Trades", "Profit Trades", "Loss Trades", "Win Rate %",
-    "Volume", "Balance", "Equity", "Open Positions", "Settlement",
+    "Volume", "Balance", "Equity", "Open Positions", "Neg. Bal. Settlement (Auto)",
   ];
   const csvRows = [
     headers.join(","),
@@ -74,7 +74,7 @@ function downloadCSV(entities: AccountEntity[], grandTotal?: AccountEntity) {
         e.net_deposit, e.realized_pnl, e.unrealized_pnl, e.net_pnl,
         e.brokerage, e.total_trades, e.profit_trades, e.loss_trades,
         e.win_rate, e.volume, e.balance, e.equity, e.open_positions,
-        e.settlement_outstanding,
+        e.written_off,
       ].join(",")
     ),
   ];
@@ -250,8 +250,8 @@ export default function AccountsDashboardPage() {
           slices (covers the rest of the last month) are auto-generated
           from today. Manual pickers still work for ad-hoc ranges and
           override the dropdown selection. All numbers on the dashboard
-          — including Settlement and Actual P&L — recompute on the new
-          window. */}
+          — including Neg. Bal. Settlement and Actual P&L — recompute on
+          the new window. */}
       <div className="flex flex-wrap items-end gap-3 rounded-lg border border-border/60 bg-card/40 p-4">
         <div>
           <label className="mb-1 block text-xs text-muted-foreground">Select Week</label>
@@ -610,8 +610,8 @@ function BrokerTotalsCard({
             {/* Use the broker-view PNL (= −net_client_pnl) so the math on this
                 line actually equals the displayed Actual P&L. Falling back to
                 net_client_pnl if an older backend doesn't yet emit the
-                broker_view_pnl field. Settlement is NO LONGER subtracted here
-                (operator request) — it's shown as its own red-on-loss tile. */}
+                broker_view_pnl field. The absorbed shortfall is NOT subtracted
+                here (operator request) — it has its own tile. */}
             {fmtAbs((data as any).broker_view_pnl ?? data.net_client_pnl)} + {fmtAbs(data.net_client_bkg)} ={" "}
             <span className={cn("font-semibold", color(data.actual_pnl))}>{fmt(data.actual_pnl)}</span>
           </div>
@@ -636,15 +636,16 @@ function BrokerTotalsCard({
             LOSS (negative) → green. Negate before `color` to flip it. Matches
             the Positions page Total-of-Both cards. */}
         <KpiTile label="Total of Both" value={fmt(data.total_of_both)} valueClass={color(String(-Number(data.total_of_both)))} hint="PNL + BKG" />
-        {/* Settlement is an outflow the broker settles to clients — a LOSS to
-            the broker. Operator request: show it in red when it's a loss
-            (positive settlement = broker pays out). Inverted tint like
-            "Total of Both": positive → red, negative (recovery) → green. */}
+        {/* Replaced the old "Settlement" tile, which showed a debt clients
+            owed the broker. That debt is no longer created: a stop-out
+            shortfall is absorbed by the house. So this figure is a pure cost
+            and is tinted red whenever it is non-zero — there is no recovery
+            direction to tint green. */}
         <KpiTile
-          label="Settlement"
-          value={fmt(data.settlement)}
-          valueClass={color(String(-Number(data.settlement)))}
-          hint="Booked − Recovered in window (lifetime snapshot if no filter). Red = loss to broker."
+          label="Neg. Bal. Settlement (Auto)"
+          value={fmt(data.written_off)}
+          valueClass={Number(data.written_off) > 0 ? "text-rose-500" : undefined}
+          hint="Stop-out shortfalls the house absorbed in this window (lifetime total if no filter). Always a cost."
         />
       </div>
 
@@ -823,7 +824,8 @@ function UserPnlTable({
           {/* Desktop table — md and up. Mobile uses a card list below
               so each row's full data is visible without horizontal
               scroll. "PNL − Settlement" column dropped on operator
-              request; per-row export buttons unchanged. */}
+              request, and "Total − Settle" with it — netting a house-absorbed
+              cost off a client's P&L never meant anything. */}
           <div className="hidden overflow-x-auto rounded-lg border border-border/60 md:block">
             <table className="w-full text-sm">
               <thead>
@@ -834,8 +836,7 @@ function UserPnlTable({
                   <th className="px-3 py-2.5 text-right text-xs font-semibold text-muted-foreground">Total PNL</th>
                   <th className="px-3 py-2.5 text-right text-xs font-semibold text-muted-foreground">Net PNL <InfoTip text="Sum of realized P&L from closed positions" /></th>
                   <th className="px-3 py-2.5 text-right text-xs font-semibold text-muted-foreground">Net BKG <InfoTip text="Total brokerage charged" /></th>
-                  <th className="px-3 py-2.5 text-right text-xs font-semibold text-muted-foreground">Settlement <InfoTip text="Net settlement booked − recovered in the selected period. Without a date filter, falls back to the user's current outstanding wallet balance (lifetime)." /></th>
-                  <th className="px-3 py-2.5 text-right text-xs font-semibold text-muted-foreground">Total − Settle <InfoTip text="Total PNL minus Settlement — the row's real take after settlement is netted off" /></th>
+                  <th className="px-3 py-2.5 text-right text-xs font-semibold text-muted-foreground">Neg. Bal. Settle <InfoTip text="What negative-balance protection cost the house: stop-out shortfalls absorbed automatically instead of being billed to the user. Always a cost, never a receivable. Windowed by the date filter; lifetime total when no filter is set." /></th>
                   <th className="px-3 py-2.5 text-center text-xs font-semibold text-muted-foreground">Actions</th>
                 </tr>
               </thead>
@@ -1031,21 +1032,11 @@ function UserPnlRow({
       <td className={`px-3 py-2.5 text-right tabular-nums font-semibold ${pnlColor(u.total_pnl)}`}>{fmtMoney(u.total_pnl)}</td>
       <td className={`px-3 py-2.5 text-right tabular-nums ${pnlColor(u.net_pnl)}`}>{fmtMoney(u.net_pnl)}</td>
       <td className="px-3 py-2.5 text-right tabular-nums">{fmtMoney(u.net_bkg)}</td>
-      <td className="px-3 py-2.5 text-right tabular-nums">{fmtMoney(u.settlement)}</td>
-      <td className={`px-3 py-2.5 text-right tabular-nums font-semibold ${pnlColor(u.pnl_minus_settlement ?? "0")}`}>
-        {fmtMoney(u.pnl_minus_settlement ?? "0")}
+      <td className={`px-3 py-2.5 text-right tabular-nums ${Number(u.written_off) > 0 ? "text-rose-500" : ""}`}>
+        {fmtMoney(u.written_off)}
       </td>
       <td className="px-3 py-2.5">
         <div className="flex items-center justify-center gap-1">
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-7 text-[10px] px-2"
-            disabled
-            title="Settlement"
-          >
-            <FileText className="size-3 mr-0.5" /> Settle
-          </Button>
           <Button
             variant="outline"
             size="sm"
@@ -1140,21 +1131,14 @@ function UserPnlCard({
           <div className="mt-0.5 font-semibold tabular-nums">₹{fmtMoney(u.net_bkg)}</div>
         </div>
         <div>
-          <div className="text-[9px] uppercase tracking-wider text-muted-foreground">Settlement</div>
-          <div className="mt-0.5 font-semibold tabular-nums">₹{fmtMoney(u.settlement)}</div>
-        </div>
-        <div>
-          <div className="text-[9px] uppercase tracking-wider text-muted-foreground">Total − Settle</div>
-          <div className={`mt-0.5 font-semibold tabular-nums ${pnlColor(u.pnl_minus_settlement ?? "0")}`}>
-            ₹{fmtMoney(u.pnl_minus_settlement ?? "0")}
+          <div className="text-[9px] uppercase tracking-wider text-muted-foreground">Neg. Bal. Settle</div>
+          <div className={`mt-0.5 font-semibold tabular-nums ${Number(u.written_off) > 0 ? "text-rose-500" : ""}`}>
+            ₹{fmtMoney(u.written_off)}
           </div>
         </div>
       </div>
 
       <div className="mt-3 grid grid-cols-2 gap-1.5">
-        <Button variant="outline" size="sm" className="h-8 text-[10px]" disabled>
-          <FileText className="size-3 mr-1" /> Settle
-        </Button>
         <Button
           variant="outline"
           size="sm"

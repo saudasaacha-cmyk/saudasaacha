@@ -187,23 +187,26 @@ def _is_system_adjustment(narration: str) -> bool:
 
 # ── Broker totals (PNL sharing snapshot) ─────────────────────────────
 
-async def _settlement_in_window(
+async def _written_off_in_window(
     user_ids: list[PydanticObjectId],
     date_filter: dict[str, Any] | None,
 ) -> Decimal:
-    """Settlement amount to attribute to a window.
+    """What negative-balance protection cost the house over a window.
 
-    Without a window: returns the live `Wallet.settlement_outstanding`
-    snapshot summed across the pool — same number every per-user wallet
-    UI in the app shows, so lifetime reads stay consistent.
+    Without a window: the lifetime `Wallet.total_written_off` snapshot
+    summed across the pool.
 
-    With a window: nets SETTLEMENT_OUTSTANDING_BOOKED (accrual debits
-    against the wallet when stop-out can't fully debit a loss) minus
-    SETTLEMENT_OUTSTANDING_RECOVERY (auto-deducted from a later
-    deposit) WalletTransaction rows whose `created_at` falls inside
-    the window. The difference is the "net settlement booked in this
-    period" — operator-meaningful for weekly reviews and what they
-    actually want to subtract from broker P&L for a given week.
+    With a window: sums the SETTLEMENT_WRITEOFF WalletTransaction rows
+    whose `created_at` falls inside it. Each one is a stop-out shortfall
+    the house absorbed rather than billing to the user.
+
+    This used to read SETTLEMENT_OUTSTANDING_BOOKED minus _RECOVERY — a
+    debt the USER owed. Those rows are frozen history now: with
+    protection on (the default) a shortfall never becomes a user debt,
+    so nothing new is ever booked against one or recovered from a later
+    deposit. The number moved from "what clients owe us" to "what we
+    ate", which is why it is subtracted from house P&L rather than
+    counted as an asset.
     """
     if not user_ids:
         return Decimal("0")
@@ -211,25 +214,17 @@ async def _settlement_in_window(
         total = Decimal("0")
         wallets = await Wallet.find({"user_id": {"$in": user_ids}}).to_list()
         for w in wallets:
-            total += to_decimal(w.settlement_outstanding)
+            total += to_decimal(w.total_written_off)
         return total
-    booked_q: dict[str, Any] = {
+    total = Decimal("0")
+    writeoff_q: dict[str, Any] = {
         "user_id": {"$in": user_ids},
-        "transaction_type": TransactionType.SETTLEMENT_OUTSTANDING_BOOKED.value,
+        "transaction_type": TransactionType.SETTLEMENT_WRITEOFF.value,
         "created_at": date_filter,
     }
-    recovery_q: dict[str, Any] = {
-        "user_id": {"$in": user_ids},
-        "transaction_type": TransactionType.SETTLEMENT_OUTSTANDING_RECOVERY.value,
-        "created_at": date_filter,
-    }
-    booked = Decimal("0")
-    for t in await WalletTransaction.find(booked_q).to_list():
-        booked += abs(to_decimal(t.amount))
-    recovered = Decimal("0")
-    for t in await WalletTransaction.find(recovery_q).to_list():
-        recovered += abs(to_decimal(t.amount))
-    return booked - recovered
+    for t in await WalletTransaction.find(writeoff_q).to_list():
+        total += abs(to_decimal(t.amount))
+    return total
 
 
 async def client_totals_for_users(
@@ -324,8 +319,8 @@ async def compute_broker_totals(
     total_withdrawals = Decimal("0")
 
     # Build the date filter at function scope so the post-block
-    # settlement helper can see it even when user_ids is empty (the
-    # `_settlement_in_window` call no-ops in that case anyway, but
+    # write-off helper can see it even when user_ids is empty (the
+    # `_written_off_in_window` call no-ops in that case anyway, but
     # keeping the variable defined avoids a NameError).
     date_filter: dict[str, Any] | None = None
     if start_utc or end_utc:
@@ -391,42 +386,44 @@ async def compute_broker_totals(
                     continue
             total_withdrawals += abs(amt)
 
-    # Settlement — windowed (BOOKED − RECOVERY WalletTransactions in
-    # the selected period) when a date filter is set, full lifetime
-    # wallet snapshot otherwise. Operator wants every tile on the
-    # dashboard, including Settlement, to track the date picker so the
-    # week-over-week comparison is honest. Lifetime fallback (no date
-    # filter) keeps the wallet snapshot so the column behaves like
-    # /users does when no period is chosen.
+    # Negative-balance settlement — windowed (SETTLEMENT_WRITEOFF rows
+    # in the selected period) when a date filter is set, full lifetime
+    # `total_written_off` snapshot otherwise. Operator wants every tile
+    # on the dashboard to track the date picker so the week-over-week
+    # comparison is honest.
     if date_filter:
-        settlement = await _settlement_in_window(user_ids, date_filter)
+        written_off = await _written_off_in_window(user_ids, date_filter)
     else:
-        settlement = Decimal("0")
+        written_off = Decimal("0")
         if user_ids:
             wallets = await Wallet.find({"user_id": {"$in": user_ids}}).to_list()
             for w in wallets:
-                settlement += to_decimal(w.settlement_outstanding)
+                written_off += to_decimal(w.total_written_off)
 
     # Broker view
     broker_view_pnl = -net_client_pnl
     total_of_both = broker_view_pnl + net_client_bkg
-    # Actual P&L = broker take (Total of Both), settlement NOT subtracted.
-    # Operator-requested revert: settlement is shown as its own tile (in red
-    # when it's a loss for the broker) rather than being baked into the
-    # headline number — admins want the raw broker economics here and read
-    # settlement separately. `settlement` is still emitted below so the UI
-    # can render the standalone (red-on-loss) tile.
+    # Actual P&L = broker take (Total of Both); write-offs NOT subtracted.
+    # Operator-requested: the absorbed shortfall is shown as its own tile (red,
+    # because it is always a cost) rather than baked into the headline — admins
+    # want the raw broker economics here and read the write-off separately.
+    # `written_off` is still emitted below so the UI can render that tile.
+    #
+    # NOTE this differs from `admin_settlement_service`, which DOES subtract
+    # write-offs from `net_house_pnl`. That one computes a payout, so money the
+    # house never collected must not be shared out; this one is a read-only
+    # dashboard, where the operator asked to see the two figures side by side.
     actual_pnl = total_of_both
 
     # ── Broker / sub-broker sharing ──────────────────────────────────
     # Default (no formal agreement): the broker's own create/edit-form %s,
     # shown as TWO independent figures —
-    #   Sharing PnL = Total of Both × PnL %   (headline take, settlement not
+    #   Sharing PnL = Total of Both × PnL %   (headline take, write-offs not
     #                                          subtracted — matches actual_pnl)
     #   Sharing BKG = client brokerage × Brokerage %
     # (Brokerage also sits inside actual_pnl; these are display tiles, not a
     # single summed payout.) A formal ACTIVE/PAUSED PnlSharingAgreement, when
-    # present, OVERRIDES this and keeps its own legacy behaviour (settlement
+    # present, OVERRIDES this and keeps its own legacy behaviour (write-offs
     # excluded) so configured agreements don't change.
     agreement = await PnlSharingAgreement.find_one({
         "broker_id": entity_id,
@@ -463,7 +460,7 @@ async def compute_broker_totals(
     if agreement:
         # A formal PnlSharingAgreement stays AUTHORITATIVE and unchanged — no
         # regression for setups configured on the P&L-Sharing page: P&L and
-        # brokerage share on their own bases, settlement excluded.
+        # brokerage share on their own bases, write-offs excluded.
         sharing_pnl = quantize_money(broker_view_pnl * (pnl_pct / Decimal("100")))
         sharing_bkg = quantize_money(net_client_bkg * (bkg_pct / Decimal("100")))
         if agreement.agreement_type == AgreementType.BROKERAGE_ONLY:
@@ -488,7 +485,7 @@ async def compute_broker_totals(
         # net_client_pnl is negative but the backend silently flips it.
         "broker_view_pnl": str(quantize_money(broker_view_pnl)),
         "total_of_both": str(quantize_money(total_of_both)),
-        "settlement": str(quantize_money(settlement)),
+        "written_off": str(quantize_money(written_off)),
         "actual_pnl": str(quantize_money(actual_pnl)),
         "sharing_pnl": str(quantize_money(sharing_pnl)),
         "sharing_bkg": str(quantize_money(sharing_bkg)),
@@ -505,7 +502,7 @@ def _empty_broker_totals() -> dict[str, Any]:
     z = "0.00"
     return {
         "net_client_pnl": z, "net_client_bkg": z, "broker_view_pnl": z, "total_of_both": z,
-        "settlement": z, "actual_pnl": z, "sharing_pnl": z, "sharing_bkg": z,
+        "written_off": z, "actual_pnl": z, "sharing_pnl": z, "sharing_bkg": z,
         "total_deposits": z, "total_withdrawals": z,
         "share_pct": "0", "brokerage_share_pct": "0", "agreement_type": None, "client_count": 0,
     }
@@ -625,21 +622,17 @@ async def get_entity_users(
 
     all_wallets = await Wallet.find({"user_id": {"$in": user_ids}}).to_list()
 
-    # Settlement: batch fetch booked/recovery transactions for all users
+    # Write-offs: one batch fetch for the whole pool. Replaced a
+    # booked-minus-recovered pair of queries — see _written_off_in_window
+    # for why that debt no longer accrues.
     if has_date:
-        booked_txns = await WalletTransaction.find({
+        writeoff_txns = await WalletTransaction.find({
             "user_id": {"$in": user_ids},
-            "transaction_type": TransactionType.SETTLEMENT_OUTSTANDING_BOOKED.value,
-            "created_at": date_filter,
-        }).to_list()
-        recovery_txns = await WalletTransaction.find({
-            "user_id": {"$in": user_ids},
-            "transaction_type": TransactionType.SETTLEMENT_OUTSTANDING_RECOVERY.value,
+            "transaction_type": TransactionType.SETTLEMENT_WRITEOFF.value,
             "created_at": date_filter,
         }).to_list()
     else:
-        booked_txns = []
-        recovery_txns = []
+        writeoff_txns = []
 
     # Build per-user lookup dicts from the batch results
     pos_by_user: dict = defaultdict(list)
@@ -652,13 +645,9 @@ async def get_entity_users(
 
     wallet_by_user: dict = {w.user_id: w for w in all_wallets}
 
-    booked_by_user: dict = defaultdict(Decimal)
-    for t in booked_txns:
-        booked_by_user[t.user_id] += abs(to_decimal(t.amount))
-
-    recovery_by_user: dict = defaultdict(Decimal)
-    for t in recovery_txns:
-        recovery_by_user[t.user_id] += abs(to_decimal(t.amount))
+    written_off_by_user: dict = defaultdict(Decimal)
+    for t in writeoff_txns:
+        written_off_by_user[t.user_id] += abs(to_decimal(t.amount))
 
     # ── Per-user aggregation in Python (no more DB calls) ────────────
     items = []
@@ -677,16 +666,12 @@ async def get_entity_users(
         wallet = wallet_by_user.get(uid)
         available_bal = to_decimal(wallet.available_balance) if wallet else Decimal("0")
         if has_date:
-            settlement_val = booked_by_user[uid] - recovery_by_user[uid]
+            written_off_val = written_off_by_user[uid]
         else:
-            settlement_val = to_decimal(wallet.settlement_outstanding) if wallet else Decimal("0")
+            written_off_val = to_decimal(wallet.total_written_off) if wallet else Decimal("0")
 
-        if total_pnl == 0 and net_pnl == 0 and net_bkg == 0 and settlement_val == 0:
+        if total_pnl == 0 and net_pnl == 0 and net_bkg == 0 and written_off_val == 0:
             continue
-
-        pnl_minus_settlement = (
-            total_pnl + settlement_val if total_pnl < 0 else total_pnl - settlement_val
-        )
         _ok, _on = _owner_of(u)
         items.append({
             "user_id": str(u.id),
@@ -697,9 +682,8 @@ async def get_entity_users(
             "net_pnl": str(quantize_money(net_pnl)),
             "net_bkg": str(quantize_money(net_bkg)),
             "total_pnl": str(quantize_money(total_pnl)),
-            "settlement": str(quantize_money(settlement_val)),
+            "written_off": str(quantize_money(written_off_val)),
             "available_balance": str(quantize_money(available_bal)),
-            "pnl_minus_settlement": str(quantize_money(pnl_minus_settlement)),
         })
 
     # Sort by total_pnl descending (highest first).
@@ -762,7 +746,7 @@ def render_entity_users_excel(
     ws.append([f"Period: {period_label}"])
     ws.append([])
 
-    headers = ["User ID", "Username", "Total PNL", "Net PNL", "Net BKG", "Settlement", "PNL - Settlement"]
+    headers = ["User ID", "Username", "Total PNL", "Net PNL", "Net BKG", "Neg. Bal. Settlement (Auto)"]
     ws.append(headers)
     row_num = 4
     for col_idx in range(1, len(headers) + 1):
@@ -777,17 +761,16 @@ def render_entity_users_excel(
             float(u["total_pnl"]),
             float(u["net_pnl"]),
             float(u["net_bkg"]),
-            float(u["settlement"]),
-            float(u["pnl_minus_settlement"]),
+            float(u["written_off"]),
         ])
 
-    for col_idx in range(3, 8):
+    for col_idx in range(3, 7):
         for row in ws.iter_rows(min_row=5, max_row=ws.max_row, min_col=col_idx, max_col=col_idx):
             for cell in row:
                 cell.number_format = _NUM_FMT
                 cell.alignment = _RIGHT
 
-    widths = [12, 20, 15, 15, 15, 15, 18]
+    widths = [12, 20, 15, 15, 15, 26]
     for i, w in enumerate(widths, 1):
         ws.column_dimensions[get_column_letter(i)].width = w
 
@@ -816,7 +799,7 @@ def render_broker_totals_excel(
         ("NET CLIENT PNL", totals["net_client_pnl"]),
         ("NET CLIENT BKG", totals["net_client_bkg"]),
         ("TOTAL OF BOTH", totals["total_of_both"]),
-        ("SETTLEMENT", totals["settlement"]),
+        ("NEG. BAL. SETTLEMENT (AUTO)", totals["written_off"]),
         ("ACTUAL PNL", totals["actual_pnl"]),
         ("SHARING PNL", totals["sharing_pnl"]),
         ("SHARING BKG", totals["sharing_bkg"]),
@@ -856,8 +839,7 @@ def render_single_user_excel(user_data: dict[str, Any], period_label: str) -> by
         ("Net PNL", user_data["net_pnl"]),
         ("Net BKG", user_data["net_bkg"]),
         ("Total PNL", user_data["total_pnl"]),
-        ("Settlement", user_data["settlement"]),
-        ("PNL - Settlement", user_data["pnl_minus_settlement"]),
+        ("Neg. Bal. Settlement (Auto)", user_data["written_off"]),
     ]
     for label, val in rows:
         ws.append([label, float(val)])
@@ -910,17 +892,16 @@ def render_entity_users_pdf(
     elements.append(Paragraph(f"Period: {period_label}", meta_style))
     elements.append(Spacer(1, 8))
 
-    headers = ["User ID", "Username", "Total PNL", "Net PNL", "Net BKG", "Settlement", "PNL-Sett."]
+    headers = ["User ID", "Username", "Total PNL", "Net PNL", "Net BKG", "Neg. Bal. Sett."]
     data = [headers]
     for u in users_data:
         data.append([
             u["user_code"], u["username"],
             _money_fmt(u["total_pnl"]), _money_fmt(u["net_pnl"]),
-            _money_fmt(u["net_bkg"]), _money_fmt(u["settlement"]),
-            _money_fmt(u["pnl_minus_settlement"]),
+            _money_fmt(u["net_bkg"]), _money_fmt(u["written_off"]),
         ])
 
-    col_widths = [50, 70, 55, 55, 50, 50, 55]
+    col_widths = [50, 70, 55, 55, 50, 75]
     tbl = Table(data, colWidths=col_widths, repeatRows=1)
     tbl.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#333333")),
@@ -968,7 +949,7 @@ def render_broker_totals_pdf(
         ["NET CLIENT BKG", _money_fmt(totals["net_client_bkg"])],
         ["TOTAL OF BOTH", _money_fmt(totals["total_of_both"])],
         ["ACTUAL PNL", _money_fmt(totals["actual_pnl"])],
-        ["SETTLEMENT (loss to broker)", _money_fmt(totals["settlement"])],
+        ["NEG. BAL. SETTLEMENT (AUTO)", _money_fmt(totals["written_off"])],
         ["SHARING PNL", _money_fmt(totals["sharing_pnl"])],
         ["SHARING BKG", _money_fmt(totals["sharing_bkg"])],
         ["TOTAL DEPOSITS", _money_fmt(totals["total_deposits"])],
