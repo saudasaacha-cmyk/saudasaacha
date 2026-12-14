@@ -142,9 +142,14 @@ async def calculate(
     if co == "close" and not is_closing:
         return ChargesBreakdown(ZERO, ZERO)
 
-    plan = plan or await get_active_plan()
-    if plan is None and netting_override is None:
-        return ChargesBreakdown(ZERO, ZERO)
+    # Only reach for the global plan when there's no netting override —
+    # with one supplied, `plan`/`detail` are computed and then never read
+    # (the `netting_override is not None` branch below wins), so this was
+    # a wasted Mongo round-trip on EVERY fill and every brokerage estimate.
+    if netting_override is None:
+        plan = plan or await get_active_plan()
+        if plan is None:
+            return ChargesBreakdown(ZERO, ZERO)
 
     detail = _detail_for(plan, segment_type) if plan else None
     if detail is None and plan is not None:

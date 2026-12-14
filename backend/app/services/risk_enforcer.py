@@ -260,10 +260,14 @@ async def _squareoff_position(
     or `target`) so the realised close price equals what the user set,
     not the live LTP at the moment the enforcer ticked — eliminates
     the 1-5 point slippage the poll-interval gap used to introduce.
-    The matching engine treats this as `expected_price` and clamps it
-    to ±1% of live bid/ask anyway, so an absurd value can't sneak
-    through; SL/TP triggers by definition fire at the current LTP, so
-    they always land well inside that cap."""
+    The matching engine does NOT clamp this. A squareoff carrying
+    `expected_price` takes the `order.is_squareoff` branch in
+    `matching_engine._resolve_fill_price` and books the price verbatim;
+    the ±1% cap lives in the NEXT branch, which forced closes never
+    reach. This comment used to claim the opposite, and that belief is
+    what let a stale mark become a real fill. The rail that actually
+    protects this path is `_price_contradicts_the_feed` below, which
+    refuses a forced exit outside today's traded range ±0.5%."""
     if p.quantity == 0:
         return
     # Never liquidate on a price the feed itself does not recognise. The
@@ -976,8 +980,13 @@ async def _enforce_for_user(
             # "profit trade me stop-out kyun?". Pinning the fill to the
             # trigger mark makes the realised P&L equal the floating loss
             # that fired the stop-out — same approach SL/TP brackets already
-            # use. The matching engine still clamps it to ±1% of live
-            # bid/ask, so a stale mark can't book an absurd price.
+            # use.
+            #
+            # NOTE: the engine does NOT clamp this. `is_squareoff` +
+            # `expected_price` books verbatim (the ±1% cap is in the
+            # branch below it, unreachable here). A wrong `p.ltp`
+            # becomes a real fill — `_price_contradicts_the_feed` is
+            # what stands between this line and that outcome.
             _so_tasks.append(
                 _squareoff_position(user, p, _so_reason, fill_at=to_decimal(p.ltp))
             )
