@@ -313,8 +313,6 @@ _RISK_SHARD_RELAX_CYCLES = 3  # ~15s at the 5s leader poll → then ignore the c
 def _risk_shard_admit(shard_id: int) -> bool:
     from app.services import market_data_service
 
-    if shard_id in _local_risk_shards_held:
-        return True
     is_leader = market_data_service.is_feed_leader()
     # HARD EXCLUSION: the feed-leader process NEVER runs a risk shard.
     # It is the WS-pool + 0.1s tick-fanout hot path on a single event loop
@@ -328,7 +326,13 @@ def _risk_shard_admit(shard_id: int) -> bool:
     # process dev is unaffected — that path co-locates risk in the feed
     # factory and never reaches this gate.)
     if is_leader:
+        # Re-checked on every renew tick (see ``_run_as_leader``), so a worker
+        # that won the feed election AFTER taking this shard hands it back
+        # instead of holding it until the process restarts.
+        _local_risk_shards_held.discard(shard_id)
         return False
+    if shard_id in _local_risk_shards_held:
+        return True
     capped = len(_local_risk_shards_held) >= _MAX_RISK_SHARDS_PER_WORKER
     if not capped:
         _local_risk_shards_held.add(shard_id)

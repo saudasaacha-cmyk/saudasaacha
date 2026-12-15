@@ -173,7 +173,7 @@ async def leader_elected(
 
             logger.info("leader_acquired", extra={"loop": name, "key": key})
             try:
-                clean_exit = await _run_as_leader(name, factory, lock)
+                clean_exit = await _run_as_leader(name, factory, lock, local_admit)
             finally:
                 try:
                     await lock.release()
@@ -204,6 +204,7 @@ async def _run_as_leader(
     name: str,
     factory: LoopFactory,
     lock: LeaderLock,
+    local_admit: Callable[[], bool] | None = None,
 ) -> bool:
     """Drive ``factory()`` while keeping the lease alive.
 
@@ -223,6 +224,22 @@ async def _run_as_leader(
                 if not await lock.renew():
                     logger.warning(
                         "leader_lock_lost",
+                        extra={"loop": name, "key": lock.key},
+                    )
+                    lost_event.set()
+                    return
+                # Re-check the per-process gate. ``local_admit`` is a LIVENESS
+                # condition, not just an entry condition: it is consulted here
+                # on every renew tick, not only before ``try_acquire``.
+                # Without this, a worker that took a risk shard while it was a
+                # plain HTTP worker and only LATER won the feed election would
+                # keep that shard for the life of the process — silently
+                # recreating the leader/risk co-location the gate exists to
+                # prevent. Yielding releases the lock, so a non-leader worker
+                # picks the shard up within one poll.
+                if local_admit is not None and not local_admit():
+                    logger.warning(
+                        "leader_yielded_local_gate",
                         extra={"loop": name, "key": lock.key},
                     )
                     lost_event.set()
