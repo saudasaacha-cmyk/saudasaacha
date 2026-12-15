@@ -233,3 +233,96 @@ def test_forex_and_crypto_have_no_close_to_move():
     for seg in ("FOREX", "CRYPTO", "CDS"):
         assert tu.market_close_time_for_segment(seg) is None
         assert not tu.is_after_close(seg, ist(2026, 11, 2, 23, 59))
+
+
+# ── the chart's session string (the THIRD copy of this rule) ────────
+#
+# `tradingview-datafeed.ts` declares a session to TradingView, and the library
+# DISCARDS bars that fall outside it rather than merely relabelling the axis.
+# So a literal there truncates the chart silently. Two were found live on
+# 2026-12-15: "0900-2330" had been eating MCX's last five candles every day
+# since the 1-Nov changeover (reported as "last candle 23:25 but the market
+# ran to 23:55"), and "0915-1530" had been eating NSE F&O's last three since
+# the bell moved on 7-Dec-2026. Neither was covered, because the tests above
+# pin `marketHours.ts` and nothing pinned the datafeed.
+
+import json  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+
+USER_APP = REPO / "frontend-user"
+DATAFEED = USER_APP / "lib" / "tradingview-datafeed.ts"
+
+needs_node = pytest.mark.skipif(
+    shutil.which("node") is None or not DATAFEED.exists(),
+    reason="needs node and the user bundle checked out",
+)
+
+
+def _sessions(cases: list[tuple[str, str, str]]) -> list[str]:
+    """Run the REAL `indianChartSession` for (exchange, instrument_type, iso)."""
+    script = (
+        'import { indianChartSession } from "./lib/marketHours.ts";\n'
+        f"const cases = {json.dumps(cases)};\n"
+        "console.log(JSON.stringify(cases.map("
+        "([e, t, iso]) => indianChartSession(e, t, new Date(iso))"
+        ")));\n"
+    )
+    node = shutil.which("node")
+    assert node, "guarded by needs_node"
+    # Inputs are json.dumps'd in and the code under test is this repo's own
+    # file — nothing here comes from outside the test.
+    proc = subprocess.run(  # noqa: S603
+        [node, "--input-type=module", "-e", script],
+        cwd=USER_APP, capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert proc.returncode == 0, f"node failed:\n{proc.stderr}"
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+@needs_node
+def test_the_chart_session_tracks_every_mcx_changeover():
+    """The bug: a 23:30 session string hid 23:30-23:55 for four months a year."""
+    cases = [("MCX", "FUT", f"{y:04d}-{m:02d}-{d:02d}T18:00:00+05:30")
+             for (y, m, d), _, _ in CIRCULARS]
+    got = _sessions(cases)
+    want = [f"0900-{hh:02d}{mm:02d}:23456" for _, (hh, mm), _ in CIRCULARS]
+    assert got == want, dict(zip([c[2][:10] for c in cases], zip(got, want)))
+
+
+@needs_node
+def test_the_chart_session_ends_where_the_backend_closes_mcx():
+    """Tie the string to the Python constants, not to a copied literal."""
+    for (y, m, d), _, _ in CIRCULARS:
+        iso = f"{y:04d}-{m:02d}-{d:02d}T18:00:00+05:30"
+        (got,) = _sessions([("MCX", "FUT", iso)])
+        end = tu.mcx_session_end(ist(y, m, d))
+        assert got == f"0900-{end.hour:02d}{end.minute:02d}:23456"
+
+
+@needs_node
+def test_nse_fno_runs_to_the_new_bell_and_cash_still_stops_at_1530():
+    """NSE/FAOP/77356 moved derivatives to 15:45 and left cash at 15:30."""
+    iso = "2026-12-15T12:00:00+05:30"
+    cash, fut, opt = _sessions(
+        [("NSE", "EQ", iso), ("NFO", "FUT", iso), ("NFO", "CE", iso)]
+    )
+    fno_end = tu.NSE_BSE_FNO_ENTRY_CLOSE
+    assert fut == opt == f"0915-{fno_end.hour:02d}{fno_end.minute:02d}:23456"
+    assert cash == "0915-1530:23456"
+    assert fut != cash, "the F&O bell moved; one string can no longer serve both"
+
+
+@needs_node
+def test_a_weekday_only_suffix_survives_on_every_branch():
+    """Without ":23456" the library draws a blank Sat+Sun on every chart."""
+    iso = "2026-12-15T12:00:00+05:30"
+    for s in _sessions([("MCX", "FUT", iso), ("NSE", "EQ", iso), ("NFO", "FUT", iso)]):
+        assert s.endswith(":23456"), s
+
+
+def test_the_datafeed_holds_no_session_literal_of_its_own():
+    ts = DATAFEED.read_text()
+    assert "indianChartSession(" in ts, "the datafeed stopped deriving its session"
+    stale = re.findall(r'"\d{4}-\d{4}:[0-9]+"', ts)
+    assert not stale, f"a hard-coded session string is back in the datafeed: {stale}"

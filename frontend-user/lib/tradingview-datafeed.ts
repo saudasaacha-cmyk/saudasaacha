@@ -13,6 +13,7 @@
  *    always sits between the SELL and BUY prices.
  */
 import { InstrumentAPI } from "./api";
+import { indianChartSession } from "./marketHours";
 
 /* ── Resolution mapping ──────────────────────────────────────────── */
 const RESOLUTION_MAP: Record<string, string> = {
@@ -389,15 +390,11 @@ export class CustomDatafeed {
       const crypto = isCryptoSymbol(token, inst);
       const extended = isExtendedHoursSymbol(token, inst);
       const is24h = crypto || extended;
-      // Indian exchange session strings — include ":23456" (Mon-Fri only) so
-      // TradingView doesn't render weekend gaps on the chart. Without the day
-      // suffix the library treats every day as a trading day, leaving two
-      // large blank spaces (Sat + Sun) between every Friday close and Monday
-      // open, which makes the chart look broken ("bahut gaffe").
-      // MCX metals/energy trade till 11:30 PM IST — use extended MCX session.
-      const exch = (inst.exchange || "").toUpperCase();
-      const isMCX = exch === "MCX";
-      const indianSession = isMCX ? "0900-2330:23456" : "0915-1530:23456";
+      // Indian exchange session string — derived, never a literal: see
+      // `indianChartSession`. The ":23456" (Mon-Fri only) suffix is what keeps
+      // TradingView from leaving two blank days between every Friday close and
+      // Monday open, which makes the chart look broken ("bahut gaffe").
+      const indianSession = indianChartSession(inst.exchange, inst.instrument_type);
       onResolve({
         name: inst.symbol,
         description: inst.name || inst.symbol,

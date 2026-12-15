@@ -56,6 +56,37 @@ function _mcxSessionEndMinutes(date: Date): number {
   }
 }
 
+/**
+ * TradingView session string for an Indian-exchange symbol.
+ *
+ * TradingView DISCARDS bars outside the declared session — it does not just
+ * relabel the axis — so a literal here silently truncates the chart. A
+ * hard-coded "0900-2330" ate MCX's last five candles every day from the
+ * November US-DST changeover to the March one (reported as "last candle
+ * 23:25 but market ran to 23:55"), and "0915-1530" ate NSE F&O's last three
+ * from 7-Dec-2026. Derived from the same rule the rest of the app uses, so
+ * the changeovers cannot drift apart again.
+ *
+ * ":23456" = Mon-Fri only, so the library draws no weekend gaps.
+ */
+export function indianChartSession(
+  exchange?: string | null,
+  instrumentType?: string | null,
+  at: Date = new Date(),
+): string {
+  if ((exchange || "").toUpperCase() === "MCX") {
+    const end = _mcxSessionEndMinutes(at);
+    const hhmm = `${String(Math.floor(end / 60)).padStart(2, "0")}${String(end % 60).padStart(2, "0")}`;
+    return `0900-${hhmm}:23456`;
+  }
+  // NSE / BSE: cash equity still rings at 15:30, but everything else on these
+  // exchanges is a future or an option and rings at 15:45 (NSE circular
+  // NSE/FAOP/77356, effective 7-Dec-2026). Mirrors NSE_BSE_FNO_ENTRY_CLOSE
+  // and NSE_BSE_CASH_SEGMENTS in backend/app/utils/time_utils.py.
+  const isCash = (instrumentType || "").toUpperCase() === "EQ";
+  return isCash ? "0915-1530:23456" : "0915-1545:23456";
+}
+
 /** IST day-of-week (0 = Sun, 6 = Sat). */
 /**
  * Special (muhurat) sessions — mirror of MUHURAT_SESSIONS in
