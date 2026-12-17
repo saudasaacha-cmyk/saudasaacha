@@ -70,6 +70,10 @@ const PERMISSION_LABELS: Array<{ key: keyof AdminPermissions; label: string }> =
   { key: "support", label: "Support" },
   { key: "download_app", label: "Download App" },
   { key: "bonuses", label: "Bonuses" },
+  // Separate from Positions: seeing a trade and rewriting it differ.
+  // Capped at the granting admin’s own grant, so a sub-admin without
+  // it cannot pass it on.
+  { key: "trade_edit", label: "Edit / delete trades" },
 ];
 
 const ALL_OFF: AdminPermissions = {
@@ -80,7 +84,7 @@ const ALL_OFF: AdminPermissions = {
   orders: false, positions: false, marketwatch: false,
   money_transactions: false, broker_deposits: false, download_app: false,
   bonuses: false, transfer_users: false, active_users: false,
-  user_contacts: false, dashboard: false,
+  user_contacts: false, dashboard: false, trade_edit: false,
 };
 
 export default function EmployeesPage() {

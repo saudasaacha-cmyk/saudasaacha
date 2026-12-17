@@ -74,6 +74,9 @@ const PERMISSION_LABELS: Array<{ key: keyof AdminPermissions; label: string }> =
   { key: "download_app", label: "Download App" },
   { key: "bonuses", label: "Bonuses" },
   { key: "transfer_users", label: "Transfer users (to other admins)" },
+  // Off by default: lets this admin (and anyone they grant it to) edit,
+  // reopen and delete trades. Viewing Positions does NOT imply this.
+  { key: "trade_edit", label: "Edit / delete trades" },
 ];
 
 const ALL_OFF: AdminPermissions = {
@@ -107,6 +110,7 @@ const ALL_OFF: AdminPermissions = {
   // Admin-tier actors always have a dashboard; the flag exists so they can
   // pass it to an employee, which is why it isn't in the grid above.
   dashboard: true,
+  trade_edit: false,
 };
 
 export default function SubAdminsPage() {
@@ -1032,6 +1036,7 @@ const BROKER_PERMS_ALL_OFF: BrokerPermissions = {
   user_contacts: "OFF",
   user_password: "OFF",
   support: "OFF",
+  trade_edit: "OFF",
 };
 
 function CreateBrokerForAdminDialog({

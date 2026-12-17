@@ -46,6 +46,10 @@ export interface AdminPermissions {
   // Overview → Dashboard. Only gates EMPLOYEEs — admin-tier actors always
   // have their own dashboard.
   dashboard: boolean;
+  // Edit / reopen / delete a trade on the Positions page. NOT part of
+  // trading_view — viewing positions and rewriting them are separate powers.
+  // Square-off and order-cancel stay under trading_view.
+  trade_edit: boolean;
 }
 
 // Tri-state permission level (admin → broker grant, or broker → sub-broker).
@@ -81,6 +85,10 @@ export interface BrokerPermissions {
   // EDIT lets the broker set their OWN support WhatsApp number for their
   // clients. OFF → their clients inherit the parent admin's number.
   support: PermissionLevel;
+  // EDIT lets the broker edit / reopen / delete their users' trades. VIEW is
+  // treated as OFF by the write gate. Capped at the parent admin's own
+  // `trade_edit`.
+  trade_edit: PermissionLevel;
 }
 
 export interface AdminUser {

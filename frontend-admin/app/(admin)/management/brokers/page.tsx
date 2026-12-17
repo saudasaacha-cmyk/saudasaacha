@@ -66,6 +66,10 @@ const PERMISSION_LABELS: Array<{ key: keyof BrokerPermissions; label: string }> 
   { key: "user_contacts", label: "Show users' email & mobile" },
   { key: "user_password", label: "Change password" },
   { key: "support", label: "Support number" },
+  // Only grantable while YOU hold "Edit / delete trades" yourself.
+  // EDIT is the only level that does anything — there is no read-only
+  // form of rewriting a trade.
+  { key: "trade_edit", label: "Edit / delete trades" },
 ];
 
 const ALL_OFF: BrokerPermissions = {
@@ -86,6 +90,7 @@ const ALL_OFF: BrokerPermissions = {
   user_contacts: "OFF",
   user_password: "OFF",
   support: "OFF",
+  trade_edit: "OFF",
 };
 
 const LEVEL_ORDER: Record<PermissionLevel, number> = { OFF: 0, VIEW: 1, EDIT: 2 };

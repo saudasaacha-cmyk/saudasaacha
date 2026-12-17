@@ -29,6 +29,7 @@ import { StatusPill } from "@/components/common/StatusPill";
 import { cn, formatINR, pnlColor } from "@/lib/utils";
 import { OwnerBadge } from "@/components/admin/OwnerBadge";
 import { useAdminAuthStore } from "@/stores/authStore";
+import { canEdit } from "@/lib/permissions";
 
 /** Bare grouped-number price — no ₹ / $ prefix on any instrument price
  *  (avg / LTP / close). `quote` accepted for call-site compatibility but
@@ -189,6 +190,11 @@ function holdSeconds(row: any): number | null {
 function AdminPositionsInner() {
   const qc = useQueryClient();
   const me = useAdminAuthStore((s) => s.admin);
+  // Editing, reopening and deleting a trade is its OWN grant (`trade_edit`),
+  // not something `trading_view` carries. Without it the backend 403s those
+  // three endpoints, so hide the buttons rather than show ones that fail.
+  // Square-off and order-cancel are NOT gated here — they stay desk work.
+  const canTradeEdit = canEdit(me, "trade_edit");
   // Super-admin's Positions page shows ONLY the super-admin's OWN direct users
   // (never any sub-admin's clients) — table + Net-P&L cards both scoped via
   // own_scope. No-op for regular admins/brokers (backend gates on role).
@@ -708,7 +714,7 @@ function AdminPositionsInner() {
 
   // Selection is only for Closed Trades; clear it whenever the visible set
   // changes (tab / page / filter / user) so a stale id never gets deleted.
-  const showSelect = tab === "closed";
+  const showSelect = tab === "closed" && canTradeEdit;
   useEffect(() => {
     setSelected(new Set());
   }, [tab, page, debouncedSearch, typeFilter, queryUserId]);
@@ -1116,6 +1122,7 @@ function AdminPositionsInner() {
         >
           {r.status === "OPEN" && (
             <>
+              {canTradeEdit && (
               <Button
                 size="sm"
                 onClick={(e) => {
@@ -1126,6 +1133,7 @@ function AdminPositionsInner() {
               >
                 <Pencil className="size-3.5" /> Edit
               </Button>
+              )}
               <Button
                 size="sm"
                 onClick={(e) => {
@@ -1138,7 +1146,7 @@ function AdminPositionsInner() {
               </Button>
             </>
           )}
-          {r.status === "CLOSED" && (
+          {r.status === "CLOSED" && canTradeEdit && (
             <>
               {/* Edit closed trade — admin can correct realised P&L
                   and relabel close_reason. Wallet auto-adjusts via
@@ -1188,6 +1196,7 @@ function AdminPositionsInner() {
           >
             <History className="size-3.5" /> Rate History
           </Button>
+          {canTradeEdit && (
           <Button
             size="sm"
             onClick={(e) => {
@@ -1200,6 +1209,7 @@ function AdminPositionsInner() {
           >
             <Trash2 className="size-3.5" />
           </Button>
+          )}
         </div>
         );
       },
@@ -1921,6 +1931,8 @@ function PositionMobileCard({
 }) {
   const isOpen = r.status === "OPEN";
   const isClosed = r.status === "CLOSED";
+  // Mirrors the desktop table — see `canTradeEdit` in PositionsPage.
+  const canTradeEdit = canEdit(me, "trade_edit");
 
   const rawSide = (r.opened_side || (Number(r.quantity) >= 0 ? "BUY" : "SELL"))
     .toString()
@@ -2092,13 +2104,18 @@ function PositionMobileCard({
         </div>
       )}
 
-      {/* ── Actions ── stops propagation so netting dialog doesn't open */}
+      {/* ── Actions ── stops propagation so netting dialog doesn't open.
+          A CLOSED row holds nothing but Edit / Reopen / Delete, so without
+          `trade_edit` the whole strip is empty — render it only when it has
+          a button, else the card ends in a bare bordered band. */}
+      {(isOpen || canTradeEdit) && (
       <div
         className="mt-3 flex items-center gap-2 border-t border-border px-3 py-2.5"
         onClick={(e) => e.stopPropagation()}
       >
         {isOpen && (
           <>
+            {canTradeEdit && (
             <Button
               size="sm"
               variant="outline"
@@ -2107,6 +2124,7 @@ function PositionMobileCard({
             >
               <Pencil className="size-3" /> Edit
             </Button>
+            )}
             <Button
               size="sm"
               variant="outline"
@@ -2117,7 +2135,7 @@ function PositionMobileCard({
             </Button>
           </>
         )}
-        {isClosed && (
+        {isClosed && canTradeEdit && (
           <>
             <Button
               size="sm"
@@ -2137,6 +2155,7 @@ function PositionMobileCard({
             </Button>
           </>
         )}
+        {canTradeEdit && (
         <Button
           size="sm"
           variant="outline"
@@ -2146,7 +2165,9 @@ function PositionMobileCard({
         >
           <Trash2 className="size-3.5" />
         </Button>
+        )}
       </div>
+      )}
 
       {/* Rate History — full-width, shown for both open + closed. */}
       <div className="px-3 pb-2.5" onClick={(e) => e.stopPropagation()}>

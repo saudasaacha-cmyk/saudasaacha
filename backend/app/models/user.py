@@ -164,6 +164,16 @@ class AdminPermissions(BaseModel):
     # first section they DO hold when this is off, so staff hired for one
     # job (say KYC) never see the pool's money and volume figures.
     dashboard: bool = False
+    # Edit / delete / reopen a TRADE (Position row). Deliberately NOT part of
+    # `trading_view` (nor one of its children): viewing the Positions page and
+    # rewriting its history are different powers. Without this, Edit / Reopen /
+    # Delete 403 even for an admin who holds trading_view + positions, and the
+    # buttons are hidden in the panel. Default False and kept out of every
+    # "grant everything" backfill (see scripts.grant_all_sections_to_existing_admins
+    # SUPER_ADMIN_ONLY) — only the super admin hands it out. Square-off and
+    # order-cancel stay on `trading_view` write: closing a live position is
+    # ordinary desk work, rewriting a settled one is not.
+    trade_edit: bool = False
 
 
 # Tri-state permissions granted by an admin to a broker (or by a broker to
@@ -209,6 +219,12 @@ class BrokerPermissions(BaseModel):
     # ADMIN, and only honoured while that admin holds
     # `AdminPermissions.user_contacts` themselves.
     user_contacts: PermissionLevel = PermissionLevel.OFF
+    # Broker-tier twin of `AdminPermissions.trade_edit`. EDIT lets the broker
+    # edit / reopen / delete their users' trades; VIEW means nothing extra here
+    # (there is no read-only form of "rewrite a trade") and is treated as OFF by
+    # the write gate. `max_grantable_perms` caps this at the parent admin's own
+    # `trade_edit`, so a broker can never be granted what their admin lacks.
+    trade_edit: PermissionLevel = PermissionLevel.OFF
 
 
 # ── User document ───────────────────────────────────────────────────

@@ -35,10 +35,11 @@ logger = logging.getLogger("grant_all_sections")
 # Both are explicit per-admin decisions by the super admin:
 #   active_users  — the Active Users roster.
 #   user_contacts — reads users' real email + phone instead of the mask.
-# Granting either to every existing sub-admin in one sweep would quietly
-# undo a privacy default and let each of them pass it to their own
+#   trade_edit    — edit / reopen / delete a trade.
+# Granting any of them to every existing sub-admin in one sweep would quietly
+# undo a safe default and let each of them pass it to their own
 # employees and brokers.
-SUPER_ADMIN_ONLY = {"active_users", "user_contacts"}
+SUPER_ADMIN_ONLY = {"active_users", "user_contacts", "trade_edit"}
 
 
 def _merged(existing: AdminPermissions | None) -> AdminPermissions:

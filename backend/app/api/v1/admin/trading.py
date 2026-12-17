@@ -1350,7 +1350,7 @@ async def admin_edit_position(
     position_id: str,
     payload: dict[str, Any],
     admin: CurrentAdmin,
-    _: None = Depends(require_perm("trading_view", "write")),
+    _: None = Depends(require_perm("trade_edit", "write")),
 ):
     """Admin-only: edit a position's entry / exit details.
 
@@ -1719,7 +1719,7 @@ async def admin_edit_position(
 async def admin_reopen_position(
     position_id: str,
     admin: CurrentAdmin,
-    _: None = Depends(require_perm("trading_view", "write")),
+    _: None = Depends(require_perm("trade_edit", "write")),
 ):
     """Flip a CLOSED position back to OPEN — admin override.
 
@@ -2773,7 +2773,7 @@ async def position_netting_entries(
 async def delete_position(
     position_id: str,
     admin: CurrentAdmin,
-    _: None = Depends(require_perm("trading_view", "write")),
+    _: None = Depends(require_perm("trade_edit", "write")),
 ):
     """Hard-delete a position record AND reverse its wallet impact.
 
@@ -3214,7 +3214,7 @@ class _BulkDeletePositionsPayload(BaseModel):
 async def bulk_delete_positions(
     payload: _BulkDeletePositionsPayload,
     admin: CurrentAdmin,
-    _: None = Depends(require_perm("trading_view", "write")),
+    _: None = Depends(require_perm("trade_edit", "write")),
 ):
     """Delete many (closed) positions in one call. Reuses the SAME single-row
     delete path per id — full wallet reversal of realised P&L + closing/opening
