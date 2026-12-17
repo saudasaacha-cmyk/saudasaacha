@@ -1517,7 +1517,7 @@ async def upload_withdrawal_proof(
     withdrawal_id: str,
     admin: CurrentAdmin,
     file: UploadFile = File(...),
-    _: None = Depends(require_perm("payments", "write")),
+    _: None = Depends(require_perm("withdrawals", "write")),
 ):
     """Attach a payment proof to a withdrawal. The USER sees this.
 
