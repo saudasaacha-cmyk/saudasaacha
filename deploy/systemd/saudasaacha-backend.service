@@ -56,6 +56,14 @@ Environment=WEB_CONCURRENCY=4
 # Load the application secrets/config.
 EnvironmentFile=/opt/saudasaacha/backend/.env
 
+# --max-requests recycles each worker after ~2000 requests, jittered so the
+# four never go together. Added 22 Dec 2026: workers had grown to ~2 GB RSS
+# each over four days, and the resulting 8 GB squeezed MongoDB off this 16 GB
+# swapless box until the kernel OOM-killed it and login hung for everyone.
+# It is the ceiling, not the cure -- it bounds ANY leak, including one nobody
+# has found yet. At ~2 requests/worker/minute it fires about once a day, which
+# costs the same as a deploy reload. Re-tune if traffic grows: too low and the
+# lifespan churns, and with it the Redis leader election.
 ExecStart=/opt/saudasaacha/backend/.venv/bin/gunicorn app.main:app \
     --worker-class uvicorn.workers.UvicornWorker \
     --bind 127.0.0.1:8000 \
@@ -63,6 +71,8 @@ ExecStart=/opt/saudasaacha/backend/.venv/bin/gunicorn app.main:app \
     --graceful-timeout 30 \
     --keep-alive 65 \
     --forwarded-allow-ips=* \
+    --max-requests 2000 \
+    --max-requests-jitter 200 \
     --access-logfile - \
     --error-logfile -
 
