@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import date as _date
 from typing import Any
 
@@ -33,6 +34,53 @@ import time as _t_hist
 
 _HISTORY_CACHE_TTL_MS = 60_000
 _history_cache: dict[tuple[str, str, int], tuple[int, list[dict]]] = {}
+
+# {"until": epoch seconds} until which Binance has rate-limit BANNED this IP; 0 = clear.
+#
+# Binance answers an over-limit caller with 418/429 and names the exact moment
+# the ban lifts: `{"code":-1003,"msg":"Way too many requests; IP(...) banned
+# until 1797932457939..."}`. Honour it, because the storm that earns the ban in
+# the first place is this module retrying: `history` deliberately does NOT cache
+# an empty answer (so a one-off blip recovers on the next poll), and every
+# failure used to collapse into the same empty list, so a ban looked exactly
+# like a blip. Each chart poll then re-hit a banned endpoint and pushed the ban
+# further out — commodity and crypto charts stayed empty for as long as anyone
+# kept a tab open. Per-worker state is enough: 4 workers cost 4 probes instead
+# of thousands of requests.
+_binance_ban: dict[str, float] = {"until": 0.0}
+# Never trust a parsed ban longer than this. A malformed timestamp must not be
+# able to wedge the feed; re-probing after the cap just earns a fresh 418
+# carrying the real expiry, which costs one request.
+_BINANCE_BAN_CAP_SEC = 3600.0
+
+
+def _note_binance_rate_limit(resp) -> None:
+    """Record a 418/429 so callers stop hitting Binance until the ban lifts."""
+    if resp is None or resp.status_code not in (418, 429):
+        return
+    now = _t_hist.time()
+    until = 0.0
+    try:
+        m = re.search(r"banned until (\d{10,16})", resp.text or "")
+        if m:
+            raw = int(m.group(1))
+            # Binance sends epoch MILLIseconds; tolerate seconds too.
+            until = raw / 1000.0 if raw > 1e11 else float(raw)
+    except Exception:  # pragma: no cover - never let parsing break the caller
+        until = 0.0
+    if until <= now:
+        # No usable timestamp (or already past): fall back to Retry-After,
+        # else a conservative minute.
+        try:
+            until = now + float(resp.headers.get("Retry-After") or 60)
+        except (TypeError, ValueError):
+            until = now + 60.0
+    until = min(until, now + _BINANCE_BAN_CAP_SEC)
+    _binance_ban["until"] = max(_binance_ban["until"], until)
+    logger.warning(
+        "binance_rate_limited",
+        extra={"status": resp.status_code, "backoff_sec": round(until - now, 1)},
+    )
 
 
 def _serialize(i) -> dict:
@@ -1021,11 +1069,21 @@ async def _fetch_binance_klines(
     limit = min(1000, max(50, per_day * days))
     url = "https://fapi.binance.com/fapi/v1/klines"
     params = {"symbol": symbol, "interval": bi, "limit": limit}
+    # Already banned → do not spend a request learning that again. Retrying
+    # through a ban is what extends it; see `_binance_ban`.
+    if _t_hist.time() < _binance_ban["until"]:
+        return []
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
             r = await client.get(url, params=params)
             r.raise_for_status()
             raw = r.json()
+    except httpx.HTTPStatusError as e:
+        # 418/429 carry the ban expiry. Separating them from every other
+        # failure is the whole point: a blip SHOULD retry on the next poll,
+        # a ban must not.
+        _note_binance_rate_limit(e.response)
+        return []
     except Exception:
         return []
 
