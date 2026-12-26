@@ -30,7 +30,7 @@ from openpyxl.utils import get_column_letter
 
 from app.core.dependencies import _pool_clause, merge_scope
 from app.models.position import Position, PositionStatus
-from app.models.transaction import TransactionType, WalletTransaction
+from app.models.transaction import REALISED_PNL_TYPES, WalletTransaction
 from app.models.user import User, UserRole, UserStatus
 from app.models.wallet import Wallet
 from app.services import user_service
@@ -164,15 +164,7 @@ async def collect_rows(
                 {
                     "$match": {
                         "user_id": {"$in": ids},
-                        "transaction_type": {
-                            "$in": [
-                                TransactionType.PNL.value,
-                                TransactionType.CHARGES.value,
-                                TransactionType.REVERSAL.value,
-                                TransactionType.SETTLEMENT_OUTSTANDING_BOOKED.value,
-                                TransactionType.SETTLEMENT_OUTSTANDING_RECOVERY.value,
-                            ]
-                        },
+                        "transaction_type": {"$in": list(REALISED_PNL_TYPES)},
                         "created_at": {"$gte": week_start},
                     }
                 },

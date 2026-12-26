@@ -50,6 +50,31 @@ class TransactionType(StrEnum):
     SETTLEMENT_WRITEOFF = "SETTLEMENT_WRITEOFF"
 
 
+# The transaction types that together make up a user's realised trading
+# P&L over a window.
+#
+# A losing close the wallet cannot fully absorb is split across TWO rows:
+# the primary PNL row carries only the part that fit in available_balance,
+# and the shortfall lands in SETTLEMENT_WRITEOFF (protection on — the
+# DEFAULT, see wallet_service.is_settlement_writeoff_on) or
+# SETTLEMENT_OUTSTANDING_BOOKED (protection off). Leave either one out and
+# the window's P&L silently overstates itself by the whole shortfall,
+# because the loss the user really took is only partly on the PNL row.
+#
+# Keep this list in ONE place. It was duplicated verbatim in
+# admin/users.py and user_export_service.py, SETTLEMENT_WRITEOFF was never
+# added to either, and the users list disagreed with the accounts
+# dashboard by exactly the week's write-offs.
+REALISED_PNL_TYPES: tuple[str, ...] = (
+    TransactionType.PNL.value,
+    TransactionType.CHARGES.value,
+    TransactionType.REVERSAL.value,
+    TransactionType.SETTLEMENT_OUTSTANDING_BOOKED.value,
+    TransactionType.SETTLEMENT_OUTSTANDING_RECOVERY.value,
+    TransactionType.SETTLEMENT_WRITEOFF.value,
+)
+
+
 class TransactionStatus(StrEnum):
     PENDING = "PENDING"
     COMPLETED = "COMPLETED"

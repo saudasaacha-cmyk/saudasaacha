@@ -247,7 +247,7 @@ async def list_users(
     # old settlement column. One grouped aggregate over just this page's users.
     from datetime import timedelta as _td
 
-    from app.models.transaction import TransactionType, WalletTransaction
+    from app.models.transaction import REALISED_PNL_TYPES, WalletTransaction
     from app.utils.time_utils import now_ist, to_utc
 
     _now_i = now_ist()
@@ -265,20 +265,13 @@ async def list_users(
     # (delete/reopen/edit undo), and the stop-out settlement legs so a delete
     # of any close nets its whole footprint back to zero. Operator: "trade
     # delete karne par pnl and brokerage dono weekly se hat jaye."
-    _WK_TYPES = [
-        TransactionType.PNL.value,
-        TransactionType.CHARGES.value,
-        TransactionType.REVERSAL.value,
-        TransactionType.SETTLEMENT_OUTSTANDING_BOOKED.value,
-        TransactionType.SETTLEMENT_OUTSTANDING_RECOVERY.value,
-    ]
     try:
         _cur = WalletTransaction.get_motor_collection().aggregate(
             [
                 {
                     "$match": {
                         "user_id": {"$in": user_ids},
-                        "transaction_type": {"$in": _WK_TYPES},
+                        "transaction_type": {"$in": list(REALISED_PNL_TYPES)},
                         "created_at": {"$gte": _wk_start},
                     }
                 },
