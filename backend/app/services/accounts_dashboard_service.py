@@ -207,6 +207,14 @@ async def _written_off_in_window(
     deposit. The number moved from "what clients owe us" to "what we
     ate", which is why it is subtracted from house P&L rather than
     counted as an asset.
+
+    One kind of write-off IS reversed, though: a close-ordering phantom,
+    booked while a sibling position still held the margin that covers it
+    and netted back the moment that margin frees (`reference_type=CLOSE`
+    recovery rows — see `wallet_service.net_phantom_settlement`). The
+    house never ate those, so the window subtracts them. The lifetime
+    branch above needs no equivalent: the net decrements
+    `total_written_off` directly.
     """
     if not user_ids:
         return Decimal("0")
@@ -224,7 +232,15 @@ async def _written_off_in_window(
     }
     for t in await WalletTransaction.find(writeoff_q).to_list():
         total += abs(to_decimal(t.amount))
-    return total
+    netted_q: dict[str, Any] = {
+        "user_id": {"$in": user_ids},
+        "transaction_type": TransactionType.SETTLEMENT_OUTSTANDING_RECOVERY.value,
+        "reference_type": "CLOSE",
+        "created_at": date_filter,
+    }
+    for t in await WalletTransaction.find(netted_q).to_list():
+        total -= abs(to_decimal(t.amount))
+    return total if total > 0 else Decimal("0")
 
 
 async def client_totals_for_users(

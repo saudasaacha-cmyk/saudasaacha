@@ -58,6 +58,17 @@ class Wallet(TimestampMixin):
     # are not being asked to pay.
     total_written_off: Money = Field(default_factory=_zero)
 
+    # Of the shortfall sitting in settlement_outstanding / total_written_off,
+    # how much was booked while the user still had `used_margin` locked on
+    # OTHER open positions — i.e. the money existed, it just wasn't in cash
+    # form yet. That part is a close-ORDERING artifact, not a real shortfall,
+    # and `release_margin` reclaims it from the freed cash
+    # (`net_phantom_settlement`). Anything still here once `used_margin`
+    # reaches 0 is a GENUINE shortfall and the marker is cleared, so this
+    # never becomes "recover settlement from the next deposit" — the
+    # behaviour the operator deliberately removed.
+    settlement_provisional: Money = Field(default_factory=_zero)
+
     total_deposits: Money = Field(default_factory=_zero)
     total_withdrawals: Money = Field(default_factory=_zero)
     total_brokerage: Money = Field(default_factory=_zero)
