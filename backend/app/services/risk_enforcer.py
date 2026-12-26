@@ -38,7 +38,7 @@ from app.services import (
     position_service,
     wallet_service,
 )
-from app.utils.decimal_utils import to_decimal
+from app.utils.decimal_utils import quantize_money, to_decimal
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +112,42 @@ _rest_call_in_progress: bool = False
 _OUTLIER_TICK_PCT = Decimal("0.35")   # >35% one-tick jump from last-good = suspect
 _OUTLIER_CONFIRM_TICKS = 3            # consecutive ticks before a suspect is accepted
 _last_good_ltp: dict[str, float] = {}              # token -> last accepted LTP
+_last_good_ts: dict[str, float] = {}               # token -> monotonic() of that price
 _outlier_pending: dict[str, tuple[float, int]] = {}  # token -> (suspect price, count)
+
+
+def _remember_good_ltp(tok: str, px: float) -> None:
+    """Record an accepted price AND when it was accepted. The timestamp is
+    what lets `_stale_mark` tell a one-tick gap from a dead feed."""
+    _last_good_ltp[tok] = px
+    _last_good_ts[tok] = time.monotonic()
+
+
+# How old the last accepted price may be and still be used to MEASURE a
+# position the feed cannot price this tick. Two minutes: the sweep
+# re-subscribes every unpriced token on every tick, so a gap that outlives
+# this is a broken feed, not a hiccup, and a price that old is a guess rather
+# than a measurement. Past it the leg is reported as UNMEASURABLE instead
+# (see `risk_book_unmeasurable`) — never silently as flat.
+_STALE_MARK_MAX_AGE_SEC = 120
+
+
+def _stale_mark(tok: str) -> Decimal | None:
+    """The last accepted price for `tok`, if recent enough to measure against.
+
+    MEASURE ONLY — never a fill price. Every force-close path is gated on a
+    LIVE tick by `_ltp_ok`, so nothing priced here can be squared off at this
+    number. That separation is the whole point: a stale mark that became a
+    real fill booked the 2026-11-30 phantom stop-out (Rs 3.22 lakh invented
+    loss) and the BTCUSD squareoff storm with the feed at 0.
+    """
+    px = _last_good_ltp.get(tok)
+    if not px or px <= 0:
+        return None
+    if time.monotonic() - _last_good_ts.get(tok, 0.0) > _STALE_MARK_MAX_AGE_SEC:
+        return None
+    return to_decimal(px)
+
 
 # Grace window (seconds) after a segment's daily open during which stop-out /
 # SL / TP are suppressed — the feed may still be on the stale overnight tick
@@ -429,6 +464,10 @@ async def _enforce_for_user(
         )
 
     total_unrealised = Decimal("0")
+    # Legs the feed could not price this tick, split by whether we could still
+    # put a number on them. `unmeasurable` is what must never read as flat.
+    unmeasurable: list[Position] = []
+    stale_marked = 0
     bracket_fired_ids: set[str] = set()
     # Snapshotted lazily the first time a bracket actually fires this tick,
     # so the post-bracket close-ordering correction nets only the phantom
@@ -518,14 +557,14 @@ async def _enforce_for_user(
                             )
                         else:
                             # Confirmed across N consecutive ticks → real move.
-                            _last_good_ltp[tok] = new_ltp
+                            _remember_good_ltp(tok, new_ltp)
                             _outlier_pending.pop(tok, None)
                     else:
-                        _last_good_ltp[tok] = new_ltp
+                        _remember_good_ltp(tok, new_ltp)
                         _outlier_pending.pop(tok, None)
                 else:
                     # First sighting this run — seed the baseline.
-                    _last_good_ltp[tok] = new_ltp
+                    _remember_good_ltp(tok, new_ltp)
             except Exception:
                 logger.debug("risk_outlier_guard_failed", exc_info=True)
         if ltp_valid:
@@ -569,14 +608,32 @@ async def _enforce_for_user(
                         "raw_ltp": str(ltp) if ltp is not None else None,
                     },
                 )
-            # No usable LTP this tick — preserve the position's last
-            # known unrealised P/L on the aggregate but DO NOT add a
-            # bogus negative driven by a zero tick. Skip bracket SL/TP
-            # checks too; they need a current price to be meaningful.
-            try:
-                total_unrealised += to_decimal(p.unrealized_pnl)
-            except Exception:
-                pass
+            # No usable LTP this tick. `p.unrealized_pnl` is NOT the answer:
+            # that field is only ever written when this loop marks a position,
+            # so a leg the feed has never priced carries exactly 0.00 — and
+            # adding it told the stop-out "this position has no loss" about a
+            # position nobody could price. That is how CL02250047's BTCUSD
+            # short ran 273 points past a 49-point stop-out line on 22-Dec
+            # while the book read flat (house wrote off 67,789.24).
+            #
+            # Measure instead against the last price the feed DID accept for
+            # this token, while it is recent enough to mean anything. A stale
+            # price may MEASURE but never FILL: `_ltp_ok` below still gates
+            # every squareoff on a LIVE tick, so this position cannot be
+            # closed at the number computed here. Bracket SL/TP stays skipped
+            # for the same reason — a trigger is an execution, not a measure.
+            mark = _stale_mark(_tok)
+            if mark is not None:
+                stale_marked += 1
+                total_unrealised += quantize_money(
+                    (mark - to_decimal(p.avg_price)) * to_decimal(p.quantity)
+                )
+            elif p.quantity:
+                # Nothing to measure with at all. Contribute NOTHING rather
+                # than a fabricated zero, and remember the leg so the sweep
+                # says so out loud below instead of reading as flat. A
+                # quantity-0 leg is no exposure, so it is not "invisible".
+                unmeasurable.append(p)
             continue
         try:
             total_unrealised += to_decimal(p.unrealized_pnl)
@@ -763,6 +820,38 @@ async def _enforce_for_user(
         open_positions = [p for p in open_positions if str(p.id) not in bracket_fired_ids]
         if not open_positions:
             return
+
+    # ── An unmeasurable book must not look like a flat one ──────────────
+    # Nothing here can be acted on: a position with no price can be neither
+    # marked nor filled, so the stop-out below is decided on an INCOMPLETE
+    # book. The only correct action is to say so, with the size of what is
+    # invisible, so an operator can intervene while the feed is down —
+    # previously this state was indistinguishable from "user is flat".
+    # Throttled per user, same interval as the per-token LTP warning.
+    if unmeasurable:
+        _um_now = time.monotonic()
+        if _um_now - _unmeasurable_warn_last.get(str(user.id), 0) >= _LTP_WARN_INTERVAL_SEC:
+            _unmeasurable_warn_last[str(user.id)] = _um_now
+            logger.warning(
+                "risk_book_unmeasurable",
+                extra={
+                    "user_id": str(user.id),
+                    "unmeasurable": len(unmeasurable),
+                    "open_positions": len(open_positions),
+                    "symbols": [p.instrument.symbol for p in unmeasurable],
+                    # What the stop-out is blind to, at entry value.
+                    "unpriced_notional": float(
+                        sum(
+                            (
+                                to_decimal(p.avg_price) * to_decimal(abs(p.quantity))
+                                for p in unmeasurable
+                            ),
+                            Decimal("0"),
+                        )
+                    ),
+                    "measured_unrealised": float(total_unrealised),
+                },
+            )
 
     # Risk policy snapshot. `get_effective_risk` walks global → per-user
     # override and returns a flat dict the same way segment-settings does.
@@ -953,6 +1042,12 @@ async def _enforce_for_user(
                 "floating_loss": float(floating_loss),
                 "balance": float(balance),
                 "unrealised": float(total_unrealised),
+                # How much of that book was priced off a LIVE tick. Non-zero
+                # means part of the breach was measured on a last-good price
+                # (still never filled at one) — the first thing to check when
+                # an operator asks why a stop-out fired during a feed gap.
+                "stale_marked": stale_marked,
+                "unmeasurable": len(unmeasurable),
             },
         )
         # Snapshot settlement BEFORE the batch so we can tell apart any
@@ -1067,6 +1162,8 @@ _RISK_ENFORCE_BATCH_SIZE = 200
 # at 4 sweeps/second = 160-200 log writes/second → measurable CPU spike.
 _ltp_warn_last: dict[str, float] = {}
 _LTP_WARN_INTERVAL_SEC = 300
+# Same throttle for the per-USER "this book cannot be measured" alarm.
+_unmeasurable_warn_last: dict[str, float] = {}
 
 
 def _zero_ltp_tokens(ltp_map: dict[str, Any]) -> list[str]:
@@ -1122,8 +1219,9 @@ _sweep_tick = 0
 
 # ── Per-process cache pruning (memory-leak guard) ─────────────────────
 # Every module-level dict the sweep keeps (_warning_armed, _user_cache,
-# _last_good_ltp, _outlier_pending, _ltp_warn_last, _rest_ltp_cache,
-# _rest_ltp_fail_ts) is keyed by user_id or token and was NEVER evicted.
+# _unmeasurable_warn_last, _last_good_ltp, _last_good_ts, _outlier_pending,
+# _ltp_warn_last, _rest_ltp_cache, _rest_ltp_fail_ts) is keyed by user_id or
+# token and was NEVER evicted.
 # Across a trading day options/futures expire and users open/close
 # positions, so these grew monotonically — the process RSS crept 4→7 GB
 # and the GC pressure made the risk sweep's wall-clock worsen steadily
@@ -1150,7 +1248,9 @@ def _prune_stale_state(active_users: set[str], active_tokens: set[str]) -> None:
 
     _prune(_warning_armed, active_users)
     _prune(_user_cache, active_users)
+    _prune(_unmeasurable_warn_last, active_users)
     _prune(_last_good_ltp, active_tokens)
+    _prune(_last_good_ts, active_tokens)
     _prune(_outlier_pending, active_tokens)
     _prune(_ltp_warn_last, active_tokens)
     _prune(_rest_ltp_cache, active_tokens)
@@ -1373,10 +1473,11 @@ async def enforce_once(shard_id: int = 0, num_shards: int = 1) -> int:
     # `subscribe()` is what actually heals this: besides adding the token to
     # `_subscribed`, it drops it from the pump's COLD rotation. A cold token is
     # only refreshed on every 10th pump pass (`_COLD_EVERY`) while `mdlive` has
-    # a 30 s TTL, so a cold token whose turn comes late has no price at all —
-    # and `enforce_user` then leaves that position's `unrealized_pnl` stale
-    # while STILL adding it to `total_unrealised`. The book reads flat while a
-    # position bleeds, and the stop-out never fires.
+    # a 30 s TTL, so a cold token whose turn comes late has no price at all.
+    # `_enforce_for_user` then measures that leg off the last accepted price
+    # (`_stale_mark`) and, past _STALE_MARK_MAX_AGE_SEC, reports the book as
+    # unmeasurable — but it still cannot be CLOSED without a live tick, so
+    # healing the subscription is what actually ends the exposure.
     #
     # This used to filter on `.isdigit()` — Zerodha's numeric tokens only.
     # Crypto / forex / metals / energy carry SYMBOL-style tokens
