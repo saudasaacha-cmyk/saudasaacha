@@ -26,10 +26,38 @@ type ExposureRow = {
   notional: number;
   margin_used: number;
   ltp: number;
+  // Null, never 0, when the feed could not price the symbol — see the
+  // endpoint docstring. Rendering "no price" as a flat 0 is what let a
+  // client's loss run five times past his balance on 22-Dec.
+  pnl: number | null;
+  priced: boolean;
+  by_user: ExposureUserLeg[];
+};
+
+type ExposureUserLeg = {
+  user_id: string;
+  user_code: string;
+  full_name: string;
+  net_qty: number;
+  pnl: number | null;
+  margin_used: number;
+  positions: number;
+};
+
+type ExposureUserRow = {
+  user_id: string;
+  user_code: string;
+  full_name: string;
+  symbols: number;
+  positions: number;
+  margin_used: number;
+  pnl: number;
+  unpriced: string[];
 };
 
 type ExposurePayload = {
   rows: ExposureRow[];
+  users: ExposureUserRow[];
   totals: {
     symbols: number;
     positions: number;
@@ -37,6 +65,8 @@ type ExposurePayload = {
     short_positions: number;
     users: number;
     margin_used: number;
+    pnl: number;
+    unpriced: string[];
   };
 };
 
@@ -76,6 +106,10 @@ export default function ExposurePage() {
       short_positions: rows.reduce((n, r) => n + r.short_positions, 0),
       users: segment === "ALL" ? (data?.totals.users ?? 0) : 0,
       margin_used: rows.reduce((n, r) => n + r.margin_used, 0),
+      // Only priced symbols count. An unpriced one is named below, not
+      // silently folded in as zero.
+      pnl: rows.reduce((n, r) => n + (r.pnl ?? 0), 0),
+      unpriced: rows.filter((r) => !r.priced).map((r) => r.symbol),
     }),
     [rows, segment, data],
   );
@@ -173,6 +207,51 @@ export default function ExposurePage() {
       align: "right" as const,
       render: (r) => <span className="font-tabular">{formatINR(r.margin_used)}</span>,
     },
+    {
+      key: "pnl",
+      header: "Client P&L (₹)",
+      align: "right" as const,
+      render: (r) =>
+        r.pnl === null ? (
+          <span className="text-xs text-amber-500" title="No live price for this symbol — the figure is unknown, not zero.">
+            no price
+          </span>
+        ) : (
+          <span className={cn("font-tabular", r.pnl >= 0 ? "text-buy" : "text-sell")}>
+            {formatINR(r.pnl)}
+          </span>
+        ),
+    },
+  ];
+
+  const userColumns: Column<ExposureUserRow>[] = [
+    { key: "user_code", header: "Code", render: (u) => <span className="font-medium">{u.user_code || "—"}</span> },
+    { key: "full_name", header: "Name", render: (u) => u.full_name || "—" },
+    { key: "symbols", header: "Symbols", align: "right" as const, render: (u) => String(u.symbols) },
+    { key: "positions", header: "Positions", align: "right" as const, render: (u) => String(u.positions) },
+    {
+      key: "margin_used",
+      header: "Margin (₹)",
+      align: "right" as const,
+      render: (u) => <span className="font-tabular">{formatINR(u.margin_used)}</span>,
+    },
+    {
+      key: "pnl",
+      header: "Client P&L (₹)",
+      align: "right" as const,
+      render: (u) => (
+        <span className="inline-flex items-center gap-2">
+          <span className={cn("font-tabular", u.pnl >= 0 ? "text-buy" : "text-sell")}>
+            {formatINR(u.pnl)}
+          </span>
+          {u.unpriced.length > 0 && (
+            <span className="text-[11px] text-amber-500" title={`No live price for ${u.unpriced.join(", ")} — those are excluded from this figure.`}>
+              +{u.unpriced.length} unpriced
+            </span>
+          )}
+        </span>
+      ),
+    },
   ];
 
   return (
@@ -203,7 +282,22 @@ export default function ExposurePage() {
         <Stat label="Sell trades open" value={String(totals.short_positions)} tone="sell" />
         <Stat label="Clients holding" value={segment === "ALL" ? String(totals.users) : "—"} />
         <Stat label="Margin used" value={formatINR(totals.margin_used)} />
+        <Stat
+          label="Client P&L"
+          value={formatINR(totals.pnl)}
+          tone={totals.pnl >= 0 ? "buy" : "sell"}
+        />
       </div>
+
+      {totals.unpriced.length > 0 && (
+        <div className="flex items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-500">
+          <span className="font-semibold">No live price:</span>
+          <span>{totals.unpriced.join(", ")}</span>
+          <span className="text-muted-foreground">
+            — left out of the P&amp;L total rather than counted as zero.
+          </span>
+        </div>
+      )}
 
       <DataTable
         columns={columns}
@@ -214,10 +308,24 @@ export default function ExposurePage() {
         tableClassName="w-max"
       />
 
+      <div className="space-y-2">
+        <h2 className="text-sm font-semibold">Client P&amp;L — by user</h2>
+        <DataTable
+          columns={userColumns}
+          rows={data?.users ?? []}
+          keyExtractor={(u) => u.user_id}
+          loading={isFetching && !data}
+          empty="No open positions right now."
+        />
+      </div>
+
       <p className="text-xs text-muted-foreground">
-        Notional is in each instrument&apos;s own currency (USD for CFDs, INR for
-        Indian contracts), so it is shown per symbol and never added up. Margin is
-        in rupees everywhere, so that column totals above.
+        Notional is in each instrument&apos;s own currency, so it is shown per
+        symbol and never added up. Margin and P&amp;L are in rupees everywhere, so
+        those columns total above. P&amp;L is marked against the live feed, not read
+        from a stored field — the house makes the opposite of the client figure. A
+        symbol with no live price shows &ldquo;no price&rdquo; and is excluded from
+        every total, because an unknown P&amp;L is not a zero one.
       </p>
     </div>
   );

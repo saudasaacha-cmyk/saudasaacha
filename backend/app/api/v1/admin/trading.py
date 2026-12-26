@@ -647,6 +647,124 @@ async def list_closed_positions_fifo(
     )
 
 
+# Per-symbol fields folded by addition vs by count, named once so
+# `_fold_exposure` seeds, accumulates and rounds them from one list.
+_EXPO_SUMS = ("net_qty", "long_qty", "short_qty", "margin_used", "notional")
+_EXPO_COUNTS = ("long_positions", "short_positions", "positions")
+
+
+def _leg_mark(leg: dict[str, Any], live: dict[str, Any], usd_inr: float) -> tuple[float, float | None]:
+    """A leg's live price and its P&L in INR — `None` when it cannot be priced.
+
+    P&L is `ltp x net_qty - signed_cost`, exact for longs, shorts and a mixed
+    book on one symbol alike. Converting to INR is what makes the figures
+    across segments legitimately addable.
+
+    An unpriced leg yields `None`, never `0.0`. That distinction is the whole
+    point: on 22-Dec a book that read flat because an unpriced position
+    contributed zero let a client's loss run five times past his balance.
+    """
+    tok = str(leg.get("token") or "")
+    ltp = 0.0
+    for cand in (live.get(tok), leg.get("ltp")):
+        try:
+            f = float(str(cand)) if cand is not None else 0.0
+        except (TypeError, ValueError):
+            f = 0.0
+        if f > 0:
+            ltp = f
+            break
+    if ltp <= 0:
+        return 0.0, None
+    rate = usd_inr if market_data_service.is_usd_quoted_segment(leg.get("segment")) else 1.0
+    pnl = (ltp * float(leg["net_qty"]) - float(leg.get("cost") or 0)) * rate
+    return ltp, round(pnl, 2)
+
+
+def _fold_exposure(
+    legs: list[dict[str, Any]],
+    live: dict[str, Any],
+    usd_inr: float,
+    who: dict[str, tuple[str, str]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Fold per-(symbol, user) legs into symbol rows and user rows.
+
+    Pure on purpose: `house_exposure` does the Redis + Mongo reads, this does
+    the arithmetic, which is what makes the P&L testable without a live feed.
+    One unpriced leg poisons its symbol's P&L to `None` and keeps the symbol
+    out of the grand total, where it is named instead.
+    """
+    by_symbol: dict[str, dict[str, Any]] = {}
+    by_user: dict[str, dict[str, Any]] = {}
+
+    for leg in legs:
+        tok = str(leg.get("token") or "")
+        ltp, pnl = _leg_mark(leg, live, usd_inr)
+        uid = str(leg.get("user_id") or "")
+        code, name = who.get(uid, ("", ""))
+
+        row = by_symbol.setdefault(tok, {
+            "token": tok, "symbol": leg.get("symbol"),
+            "exchange": leg.get("exchange"), "segment": leg.get("segment"),
+            **dict.fromkeys(_EXPO_SUMS, 0.0), **dict.fromkeys(_EXPO_COUNTS, 0),
+            "users": 0, "ltp": ltp, "priced": True, "pnl": 0.0, "by_user": [],
+        })
+        ur = by_user.setdefault(uid, {
+            "user_id": uid, "user_code": code, "full_name": name,
+            "symbols": 0, "positions": 0, "margin_used": 0.0,
+            "pnl": 0.0, "unpriced": [],
+        })
+
+        for k in _EXPO_SUMS:
+            row[k] += float(leg.get(k) or 0)
+        for k in _EXPO_COUNTS:
+            row[k] += int(leg.get(k) or 0)
+        row["users"] += 1
+        ur["symbols"] += 1
+        ur["positions"] += int(leg.get("positions") or 0)
+        ur["margin_used"] += float(leg.get("margin_used") or 0)
+
+        if pnl is None:
+            row["priced"] = False
+            row["pnl"] = None
+            ur["unpriced"].append(leg.get("symbol"))
+        else:
+            ur["pnl"] += pnl
+            if row["pnl"] is not None:
+                row["pnl"] += pnl
+
+        row["by_user"].append({
+            "user_id": uid, "user_code": code, "full_name": name,
+            "net_qty": float(leg["net_qty"]), "pnl": pnl,
+            "margin_used": float(leg.get("margin_used") or 0),
+            "positions": int(leg.get("positions") or 0),
+        })
+
+    return _finalise_exposure(by_symbol, by_user)
+
+
+def _finalise_exposure(
+    by_symbol: dict[str, dict[str, Any]], by_user: dict[str, dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Round the folded figures and order both tables worst-P&L-first.
+
+    Unpriced symbols sort last inside `by_user` rather than as a zero, so an
+    operator never reads "no price yet" as "flat".
+    """
+    for row in by_symbol.values():
+        for k in _EXPO_SUMS:
+            row[k] = round(row[k], 2)
+        row["pnl"] = None if row["pnl"] is None else round(row["pnl"], 2)
+        row["by_user"].sort(key=lambda b: (b["pnl"] is None, b["pnl"] or 0))
+
+    users_rows = sorted(by_user.values(), key=lambda u: u["pnl"])
+    for u in users_rows:
+        u["pnl"] = round(u["pnl"], 2)
+        u["margin_used"] = round(u["margin_used"], 2)
+
+    return sorted(by_symbol.values(), key=lambda r: -r["notional"]), users_rows
+
+
 @router.get("/exposure", response_model=APIResponse[Any])
 async def house_exposure(
     admin: CurrentAdmin,
@@ -659,10 +777,17 @@ async def house_exposure(
     means the house is short 40, and `net_qty` is what the house would have to
     hedge to be flat.
 
-    No P&L column: open P&L is only persisted when the risk loop marks a row,
-    and notional/P&L are in each instrument's own currency (USD for CFDs, INR
-    for MCX), so one summed figure across symbols would be a wrong number
-    rather than a useful one. `margin_used` is INR everywhere and is summed.
+    P&L is computed here, NOT read from `Position.unrealized_pnl` — that field
+    is only written when the risk loop marks a row, so in Mongo it reads 0.00
+    for most of the book and a column fed from it would be a confident lie.
+    Each symbol is marked against the live `mdlive` price and converted to INR
+    (USD for CFDs, INR for Indian contracts) so the figures ARE comparable and
+    the total means something. `margin_used` is INR everywhere and is summed.
+
+    A symbol the feed cannot price carries `priced: false` and is LEFT OUT of
+    the total, which also names it in `totals["unpriced"]`. Showing 0.00 for an
+    unpriced symbol is the same mistake that let a client's loss run five times
+    past his balance on 22 Dec: "I don't know" must never render as "no loss".
 
     Aggregated in Mongo rather than in Python: the per-user Positions page
     already pulls rows one user at a time, and folding thousands of rows in
@@ -676,7 +801,7 @@ async def house_exposure(
     scope = await scoped_user_ids(admin)
     if scope is not None:
         if not scope:
-            return APIResponse(data={"rows": [], "totals": {}})
+            return APIResponse(data={"rows": [], "users": [], "totals": {}})
         match["user_id"] = {"$in": scope}
     if segment:
         match["segment_type"] = segment
@@ -690,6 +815,7 @@ async def house_exposure(
                     "symbol": "$instrument.symbol",
                     "exchange": "$instrument.exchange",
                     "segment": "$segment_type",
+                    "user_id": "$user_id",
                 },
                 # `quantity` is signed: long positive, short negative.
                 "net_qty": {"$sum": "$quantity"},
@@ -715,6 +841,17 @@ async def house_exposure(
                         "$multiply": [{"$abs": "$quantity"}, {"$toDouble": "$avg_price"}]
                     }
                 },
+                # SIGNED cost, so one subtraction marks the whole group:
+                #   pnl = ltp x net_qty - cost
+                # Long (q>0): ltp*q - avg*q = (ltp-avg)*q.
+                # Short (q<0): the signs invert twice and it profits as the
+                # price falls. Mixed long+short legs on one symbol fold
+                # correctly too, which a weighted-average price would not.
+                "cost": {
+                    "$sum": {
+                        "$multiply": ["$quantity", {"$toDouble": "$avg_price"}]
+                    }
+                },
                 # Every open row on a symbol carries the same ticker-updated
                 # price, so the max is simply the current one (0 when cold).
                 "ltp": {"$max": {"$toDouble": "$ltp"}},
@@ -727,6 +864,7 @@ async def house_exposure(
                 "symbol": "$_id.symbol",
                 "exchange": "$_id.exchange",
                 "segment": "$_id.segment",
+                "user_id": "$_id.user_id",
                 "net_qty": 1,
                 "long_qty": 1,
                 "short_qty": 1,
@@ -736,13 +874,38 @@ async def house_exposure(
                 "users": {"$size": "$users"},
                 "margin_used": {"$round": ["$margin_used", 2]},
                 "notional": {"$round": ["$notional", 2]},
+                "cost": 1,
                 "ltp": 1,
             }
         },
-        {"$sort": {"notional": -1}},
     ]
-    rows = await Position.aggregate(pipeline).to_list()
+    legs = await Position.aggregate(pipeline).to_list()
 
+    # ── Mark the book against the live feed ──────────────────────────
+    # ONE Redis MGET over the leader's `mdlive` snapshot — the same source
+    # the risk enforcer marks against, so this page and a stop-out can never
+    # disagree about what a symbol is worth.
+    tokens = sorted({str(leg["token"]) for leg in legs if leg.get("token")})
+    live: dict[str, Any] = {}
+    if tokens:
+        try:
+            live = await market_data_service.get_ltp_batch_mdlive(tokens)
+        except Exception:  # noqa: BLE001 — a cold cache must not 500 the page
+            live = {}
+
+    # Who is in the book, for the per-user split.
+    user_oids = list({leg["user_id"] for leg in legs if leg.get("user_id")})
+    who: dict[str, tuple[str, str]] = {}
+    if user_oids:
+        for u in await User.find({"_id": {"$in": user_oids}}).to_list():
+            who[str(u.id)] = (u.user_code or "", u.full_name or "")
+
+    rows, users_rows = _fold_exposure(
+        legs, live, market_data_service.get_usd_inr_rate(), who
+    )
+
+    # The total sums only what we could price. A symbol with no feed is
+    # NAMED rather than counted as zero — see the docstring.
     totals = {
         "symbols": len(rows),
         "positions": sum(r["positions"] for r in rows),
@@ -750,17 +913,13 @@ async def house_exposure(
         "short_positions": sum(r["short_positions"] for r in rows),
         # INR everywhere, so this one total is comparable across symbols.
         "margin_used": round(sum(r["margin_used"] for r in rows), 2),
-        "users": 0,
+        # Client P&L, INR. The HOUSE makes the opposite of this number.
+        "pnl": round(sum(r["pnl"] for r in rows if r["pnl"] is not None), 2),
+        "unpriced": [r["symbol"] for r in rows if not r["priced"]],
+        "users": len(users_rows),
+        "usd_inr": market_data_service.get_usd_inr_rate(),
     }
-    if rows:
-        # Distinct users across the whole book, not the sum of per-symbol
-        # counts (one client holding three symbols is still one client).
-        distinct = await Position.aggregate(
-            [{"$match": match}, {"$group": {"_id": "$user_id"}}, {"$count": "n"}]
-        ).to_list()
-        totals["users"] = distinct[0]["n"] if distinct else 0
-
-    return APIResponse(data={"rows": rows, "totals": totals})
+    return APIResponse(data={"rows": rows, "users": users_rows, "totals": totals})
 
 
 @router.get("/positions", response_model=APIResponse[Any])
