@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from datetime import UTC
+from datetime import UTC, timedelta
 from typing import Any
 
 from beanie import PydanticObjectId
@@ -22,7 +22,12 @@ from app.core.dependencies import (
 )
 from app.core.security import hash_password
 from app.models.audit_log import AuditAction
-from app.models.transaction import TransactionType
+from app.models.position import Position, PositionStatus
+from app.models.transaction import (
+    REALISED_PNL_TYPES,
+    TransactionType,
+    WalletTransaction,
+)
 from app.models.user import User, UserRole, UserStatus
 from app.schemas.admin.common import (
     BlockUserRequest,
@@ -33,7 +38,7 @@ from app.schemas.common import APIResponse
 from app.services import user_service, wallet_service
 from app.services.audit_service import log_event
 from app.utils.decimal_utils import to_decimal128
-from app.utils.time_utils import now_ist
+from app.utils.time_utils import now_ist, to_utc
 
 router = APIRouter(prefix="/users", tags=["admin-users"])
 
@@ -138,6 +143,63 @@ async def _enrich_admin_broker_names(rows: list[dict]) -> None:
         )
 
 
+async def _weekly_pnl_map(user_ids: list[PydanticObjectId]) -> dict[str, float]:
+    """Net realised P&L booked this ISO week (Monday 00:00 IST -> now).
+
+    One grouped aggregate over just the page's users, so the all-users list
+    stays a single round-trip.
+
+    NET, not gross: summing only PNL rows made the column (a) gross, with
+    brokerage never subtracted, and (b) sticky after a delete — deleting a
+    closed trade posts a REVERSAL row, not a PNL row, so the deleted trade's
+    P&L lingered forever. `REALISED_PNL_TYPES` carries CHARGES (brokerage),
+    REVERSAL (delete / reopen / edit undo) and both stop-out settlement legs,
+    so deleting a close nets its whole footprint back to zero. Operator:
+    "trade delete karne par pnl and brokerage dono weekly se hat jaye."
+    """
+    now_i = now_ist()
+    week_start = to_utc(
+        (now_i - timedelta(days=now_i.weekday())).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+    )
+    out: dict[str, float] = {}
+    try:
+        cur = WalletTransaction.get_motor_collection().aggregate(
+            [
+                {
+                    "$match": {
+                        "user_id": {"$in": user_ids},
+                        "transaction_type": {"$in": list(REALISED_PNL_TYPES)},
+                        "created_at": {"$gte": week_start},
+                    }
+                },
+                {"$group": {"_id": "$user_id", "pnl": {"$sum": {"$toDouble": "$amount"}}}},
+            ]
+        )
+        async for row in cur:
+            out[str(row["_id"])] = float(row.get("pnl") or 0.0)
+    except Exception:  # noqa: BLE001 — a missing column beats a failed page
+        return {}
+    return out
+
+
+async def _open_position_holders() -> list[PydanticObjectId]:
+    """User ids currently carrying an open position — the "Open position" tab.
+
+    `distinct` over OPEN rows only: the open book is tens of rows next to the
+    whole positions collection, and it keeps the user query a plain `_id $in`
+    that still honours scope, search and status rather than needing a join.
+
+    An empty result yields `{"$in": []}`, which matches nothing — the right
+    answer when nobody holds a position, and it keeps paging and meta on the
+    same code path as the Live and Demo tabs.
+    """
+    return await Position.get_motor_collection().distinct(
+        "user_id", {"status": PositionStatus.OPEN.value}
+    )
+
+
 @router.get("", response_model=APIResponse[dict])
 async def list_users(
     admin: CurrentAdmin,
@@ -204,6 +266,8 @@ async def list_users(
         # Live-tab (default): exclude demo accounts from all admin views.
         query["is_demo"] = {"$ne": True}
         query["email"] = {"$not": re.compile(r"@demo\.local$", re.IGNORECASE)}
+        if mode == "open":
+            query["_id"] = {"$in": await _open_position_holders()}
 
     scope = await scoped_user_filter(admin)
     search: dict | None = None
@@ -242,46 +306,7 @@ async def list_users(
     wallets = await Wallet.find({"user_id": {"$in": user_ids}}).to_list()
     wallet_map = {str(w.user_id): w for w in wallets}
 
-    # Weekly closed P&L (#6) — net realised P&L booked in the current ISO week
-    # (Monday 00:00 IST → now). Surfaced on the all-users page in place of the
-    # old settlement column. One grouped aggregate over just this page's users.
-    from datetime import timedelta as _td
-
-    from app.models.transaction import REALISED_PNL_TYPES, WalletTransaction
-    from app.utils.time_utils import now_ist, to_utc
-
-    _now_i = now_ist()
-    _wk_start = to_utc(
-        (_now_i - _td(days=_now_i.weekday())).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-    )
-    wk_pnl_map: dict[str, float] = {}
-    # NET realized P&L for the week = booked P&L − brokerage ± any admin
-    # reversals. Summing ONLY PNL rows made the column (a) gross (brokerage
-    # never subtracted) and (b) sticky after a delete — deleting a closed
-    # trade posts a REVERSAL row (not a PNL row), so the deleted trade's P&L
-    # lingered here forever. Include CHARGES (brokerage), REVERSAL
-    # (delete/reopen/edit undo), and the stop-out settlement legs so a delete
-    # of any close nets its whole footprint back to zero. Operator: "trade
-    # delete karne par pnl and brokerage dono weekly se hat jaye."
-    try:
-        _cur = WalletTransaction.get_motor_collection().aggregate(
-            [
-                {
-                    "$match": {
-                        "user_id": {"$in": user_ids},
-                        "transaction_type": {"$in": list(REALISED_PNL_TYPES)},
-                        "created_at": {"$gte": _wk_start},
-                    }
-                },
-                {"$group": {"_id": "$user_id", "pnl": {"$sum": {"$toDouble": "$amount"}}}},
-            ]
-        )
-        async for _row in _cur:
-            wk_pnl_map[str(_row["_id"])] = float(_row.get("pnl") or 0.0)
-    except Exception:  # noqa: BLE001
-        wk_pnl_map = {}
+    wk_pnl_map = await _weekly_pnl_map(user_ids)
 
     for item in items:
         w = wallet_map.get(item["id"])

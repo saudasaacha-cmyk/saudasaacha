@@ -49,7 +49,7 @@ export default function AdminUsersPage() {
   const [exportOpen, setExportOpen] = useState(false);
   const [q, setQ] = useState("");
   const [status, setStatus] = useState<string>("");
-  const [mode, setMode] = useState<"live" | "demo">("live");
+  const [mode, setMode] = useState<"live" | "demo" | "open">("live");
   const [page, setPage] = useState(1);
   const [ledgerUser, setLedgerUser] = useState<any | null>(null);
   const [statsUser, setStatsUser] = useState<any | null>(null);
@@ -300,12 +300,17 @@ export default function AdminUsersPage() {
   const total = data?.meta?.total ?? 0;
   const totalPages = data?.meta?.total_pages ?? 1;
   const isDemo = mode === "demo";
+  const isOpenPos = mode === "open";
 
   return (
     <div className="space-y-4">
       <PageHeader
-        title={isDemo ? "Demo users" : "All users"}
-        description={`${total} ${isDemo ? "demo" : ""} users`}
+        title={isDemo ? "Demo users" : isOpenPos ? "Users with open positions" : "All users"}
+        description={
+          isOpenPos
+            ? `${total} ${total === 1 ? "client is" : "clients are"} carrying a position right now`
+            : `${total} ${isDemo ? "demo" : ""} users`
+        }
         actions={
           <div className="flex flex-wrap gap-2">
             {me?.role === "SUPER_ADMIN" && (
@@ -331,7 +336,7 @@ export default function AdminUsersPage() {
           the ACTIVE column below answers a different one. */}
       <OnlineUsersCard />
 
-      {/* Live / Demo mode toggle */}
+      {/* Live / Demo / Open-position mode toggle */}
       <div className="inline-flex rounded-lg border border-border bg-muted/40 p-1">
         <button
           onClick={() => { setMode("live"); setPage(1); }}
@@ -352,6 +357,16 @@ export default function AdminUsersPage() {
           }`}
         >
           Demo
+        </button>
+        <button
+          onClick={() => { setMode("open"); setPage(1); }}
+          className={`rounded-md px-4 py-1.5 text-xs font-semibold transition-colors ${
+            isOpenPos
+              ? "bg-emerald-500/20 shadow text-emerald-500"
+              : "text-muted-foreground hover:text-foreground"
+          }`}
+        >
+          Open position
         </button>
       </div>
 
