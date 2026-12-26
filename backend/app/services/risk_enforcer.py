@@ -1069,6 +1069,25 @@ _ltp_warn_last: dict[str, float] = {}
 _LTP_WARN_INTERVAL_SEC = 300
 
 
+def _zero_ltp_tokens(ltp_map: dict[str, Any]) -> list[str]:
+    """Tokens in `ltp_map` the feed could not price this tick.
+
+    Deliberately type-agnostic: Zerodha tokens are numeric strings, while
+    crypto / forex / metals / energy are symbol-style (`CRYPTO_BTCUSD`,
+    `XAUUSD`). Filtering to digits here is what kept the latter cold — and
+    therefore unpriced — forever.
+    """
+    out: list[str] = []
+    for tok, val in ltp_map.items():
+        try:
+            priced = float(str(val or 0)) > 0
+        except (TypeError, ValueError):
+            priced = False
+        if not priced:
+            out.append(tok)
+    return out
+
+
 async def _enforce_one_user_safe(
     user: User | None,
     open_positions: list[Position],
@@ -1348,22 +1367,37 @@ async def enforce_once(shard_id: int = 0, num_shards: int = 1) -> int:
 
     _t2 = asyncio.get_event_loop().time()
 
-    # Trigger WS subscription for zero-LTP numeric tokens so next tick has a price.
-    zero_numeric = [
-        t for t, v in shared_ltp.items()
-        if (v is None or float(str(v or 0)) <= 0) and str(t).lstrip("-").isdigit()
-    ]
-    if zero_numeric:
+    # Re-subscribe every open-position token the feed has no price for, so the
+    # next tick has one.
+    #
+    # `subscribe()` is what actually heals this: besides adding the token to
+    # `_subscribed`, it drops it from the pump's COLD rotation. A cold token is
+    # only refreshed on every 10th pump pass (`_COLD_EVERY`) while `mdlive` has
+    # a 30 s TTL, so a cold token whose turn comes late has no price at all —
+    # and `enforce_user` then leaves that position's `unrealized_pnl` stale
+    # while STILL adding it to `total_unrealised`. The book reads flat while a
+    # position bleeds, and the stop-out never fires.
+    #
+    # This used to filter on `.isdigit()` — Zerodha's numeric tokens only.
+    # Crypto / forex / metals / energy carry SYMBOL-style tokens
+    # (`CRYPTO_BTCUSD`, `XAUUSD`, `XAGUSD`, `USOIL`…), so they never healed and
+    # stayed cold indefinitely. In production those were the three most
+    # frequent `risk_ltp_fetch_failed` symbols by a wide margin — XAUUSD 473,
+    # BTCUSD 451, XAGUSD 308 over five days — and CL02250047's BTCUSD short ran
+    # 273 points past a stop-out line 49 points away because of it.
+    zero_tokens = _zero_ltp_tokens(shared_ltp)
+    if zero_tokens:
         try:
-            if num_shards > 1:
-                # The Zerodha WS lives on the feed leader, not here. Announce
-                # the tokens on the cross-worker `feed:subscribe` channel
-                # (market_data_service.subscribe publishes it when this worker
-                # isn't the feed leader) so the leader subscribes them.
-                market_data_service.subscribe(zero_numeric)
-            else:
+            # Always announce. `subscribe()` un-colds the token locally and,
+            # when this worker is not the feed leader, publishes it on the
+            # cross-worker `feed:subscribe` channel so the leader subscribes it
+            # on whichever upstream owns it (Zerodha or Infoway).
+            market_data_service.subscribe(zero_tokens)
+            if num_shards <= 1:
+                # Single shard: this worker owns the Zerodha WS, so ask it
+                # directly for the numeric tokens as well.
                 from app.services.zerodha_service import zerodha as _zs
-                int_toks = [int(t) for t in zero_numeric]
+                int_toks = [int(t) for t in zero_tokens if str(t).lstrip("-").isdigit()]
                 if int_toks and _zs.is_connected:
                     asyncio.create_task(
                         _zs.subscribe_tokens_on_demand(int_toks),
