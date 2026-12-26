@@ -1610,6 +1610,87 @@ async def open_position_subscription_loop(interval_sec: float = 120.0) -> None:
         await _asyncio.sleep(interval_sec)
 
 
+# ── Pump pass deadline ──────────────────────────────────────────────
+# One pass of the pump must never wait longer than this.
+#
+# `asyncio.gather` waits for its SLOWEST member, and the admin-spread leg of
+# `_overlay_all` is the only leg with NO timeout of its own: `_apply_admin_spread`
+# → `_segment_for_token` (`Instrument.find_one`) + `netting_service.resolve_spread`
+# (`NettingSegment` + `SuperAdminSegmentOverride` + `NettingScriptOverride`).
+# Those fire whenever the 30 s / 300 s Redis entry for that token has just
+# expired — ~30 tokens a second at this book size — and a Motor read has no
+# socket timeout, so a Mongo stall blocks them indefinitely. One such token was
+# therefore enough to stop `_write_mdlive_batch` running AT ALL, and every one
+# of the ~900 subscribed tokens lost its `mdlive` key 30 s later. That is why
+# `risk_ltp_fetch_failed` arrives for many symbols, both vendors and every
+# segment, inside the same minute: a global publisher stall, not a feed problem.
+#
+# Cold tokens get a turn only once per `_COLD_EVERY` passes, so the deadline has
+# to stay under `_MDLIVE_TTL_SEC / _COLD_EVERY` (= 3.0 s) or a cold token's key
+# expires between two of its turns. It also has to clear the 2 s per-overlay
+# vendor timeout so a legitimately slow vendor pass isn't chopped every time.
+_PASS_DEADLINE_SEC = 2.5
+
+
+async def _overlay_pass(
+    pending: list[tuple[str, dict[str, Any]]],
+) -> list[tuple[str, dict[str, Any], Any]]:
+    """Overlay every pending token under ONE deadline for the whole pass.
+
+    Returns `(token, base, overlaid)` for each token that FINISHED — either the
+    overlaid quote or the exception it raised (the caller already falls back to
+    `base` for an exception).
+
+    A token still running at the deadline is cancelled and DROPPED from the
+    batch: no `_state` write, no `mdlive`, no publish. It is deliberately not
+    reported as an exception, because that path republishes the cached `base`
+    quote with a fresh `ts` — which would hand the risk enforcer a price the
+    overlay could no longer confirm, stamped as live. That is the failure that
+    marked a book at four-day-old prices and invented a Rs 3.22 lakh floating
+    loss (see `_fetch_ltp_quotes` in risk_enforcer.py). Blind on one token is
+    recoverable; confidently wrong on it is not — and the point here is that
+    the OTHER ~900 tokens keep their fresh `mdlive` either way.
+
+    One pass-wide timer is why this isn't `asyncio.wait_for` per token: `gather`
+    already wrapped each coroutine in a Task, so this adds none, whereas N
+    `wait_for`s add N Tasks + N timer handles per pass — the churn that pinned
+    the single-core feed leader near 100% CPU (see the fast path in
+    `_overlay_all`).
+    """
+    tasks = [
+        asyncio.ensure_future(_overlay_all(token, base, allow_rest=False))
+        for token, base in pending
+    ]
+    try:
+        _, late = await asyncio.wait(tasks, timeout=_PASS_DEADLINE_SEC)
+    except asyncio.CancelledError:
+        # Leadership lost / shutdown. `gather` used to cancel its children for
+        # us; these are independent Tasks, so cancel them by hand or a handover
+        # leaves ~900 overlays running on a process that no longer owns the feed.
+        for task in tasks:
+            task.cancel()
+        raise
+    if late:
+        for task in late:
+            task.cancel()
+        # A pass that hits the deadline still publishes, so it no longer leaves
+        # a hole in `market_tick_pump` — this line is what makes it visible, and
+        # it is how you tell "pump crawling" from "pump down" in the logs.
+        logger.warning(
+            "market_tick_pass_deadline late=%d of=%d deadline_sec=%.1f",
+            len(late),
+            len(pending),
+            _PASS_DEADLINE_SEC,
+        )
+    out: list[tuple[str, dict[str, Any], Any]] = []
+    for (token, base), task in zip(pending, tasks, strict=True):
+        if not task.done() or task.cancelled():
+            continue
+        exc = task.exception()
+        out.append((token, base, exc if exc is not None else task.result()))
+    return out
+
+
 # ── Background tick loop ────────────────────────────────────────────
 async def tick_loop(interval_sec: float = 1.0) -> None:
     """Fan out subscribed instrument ticks to Redis pub/sub.
@@ -1676,13 +1757,7 @@ async def tick_loop(interval_sec: float = 1.0) -> None:
                     # order panel. The risk enforcer already WS-subscribes any
                     # zero-LTP open-position token, so cold tokens self-heal to
                     # a live tick within a few seconds.
-                    results = await asyncio.gather(
-                        *(
-                            _overlay_all(token, base, allow_rest=False)
-                            for token, base in pending
-                        ),
-                        return_exceptions=True,
-                    )
+                    results = await _overlay_pass(pending)
                     # Multi-worker: mirror each live quote to Redis so the
                     # non-leader workers (cold `_state`) can serve quotes +
                     # fills from `mdlive:{token}` without running their own feed.
@@ -1692,7 +1767,7 @@ async def tick_loop(interval_sec: float = 1.0) -> None:
                     # awaits — N serial publishes held the pool + contended the
                     # co-located risk shard's mdlive MGET, spiking tick_overruns.
                     publish_items: list[tuple[str, dict[str, Any]]] = []
-                    for (token, base), overlaid in zip(pending, results):
+                    for token, base, overlaid in results:
                         if isinstance(overlaid, Exception):
                             q = base
                         else:
