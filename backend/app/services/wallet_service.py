@@ -137,6 +137,28 @@ def _balance_total(w: Wallet) -> Decimal:
     return add(w.available_balance, w.credit_limit)
 
 
+def _provisional_after_booking(w: Wallet, settlement_booked: Decimal) -> Decimal:
+    """New `settlement_provisional` once `settlement_booked` has been booked.
+
+    A shortfall booked while the user still has margin locked on OTHER open
+    positions is NOT a real shortfall — the money exists, it is just not in
+    cash form yet. `release_margin` reclaims that part when the sibling
+    closes. Only the slice the locked margin could actually cover is marked;
+    the rest is genuine and stands. See `net_phantom_settlement`.
+
+    ponytail: a flat min(shortfall, used_margin) — it does not record WHICH
+    sibling's margin backs the marker, so an admin `recompute_used_margin`
+    that zeroes used_margin outside `release_margin` leaves the marker
+    standing until the next real release clears it. Per-position attribution
+    only if that ever actually bites.
+    """
+    locked = to_decimal(w.used_margin)
+    provisional = settlement_booked if settlement_booked < locked else locked
+    if provisional <= ZERO:
+        return to_decimal(w.settlement_provisional)
+    return add(to_decimal(w.settlement_provisional), provisional)
+
+
 # Negative-balance protection. ON by default — the house absorbs a shortfall
 # instead of carrying it as a user debt, which is what the operator asked for
 # and what regulated brokers call negative-balance protection. An admin can
@@ -323,6 +345,9 @@ async def adjust(
                 set_fields["settlement_outstanding"] = to_decimal128(
                     add(to_decimal(w.settlement_outstanding), settlement_booked)
                 )
+            set_fields["settlement_provisional"] = to_decimal128(
+                _provisional_after_booking(w, settlement_booked)
+            )
         if transaction_type == TransactionType.DEPOSIT:
             set_fields["total_deposits"] = to_decimal128(add(w.total_deposits, amt))
         elif transaction_type == TransactionType.WITHDRAWAL:
@@ -866,6 +891,7 @@ async def force_debit(
             else:
                 new_outstanding = add(to_decimal(w.settlement_outstanding), overflow)
                 new_written_off = to_decimal(w.total_written_off)
+            new_provisional = _provisional_after_booking(w, overflow)
         else:
             # Manual mode: full magnitude hits available, no settlement
             # booking. The pending SettlementRequest captures the gap.
@@ -874,6 +900,7 @@ async def force_debit(
             new_balance = before - amt  # may go negative
             new_outstanding = to_decimal(w.settlement_outstanding)
             new_written_off = to_decimal(w.total_written_off)
+            new_provisional = to_decimal(w.settlement_provisional)
 
         updated = await Wallet.get_motor_collection().find_one_and_update(
             {"_id": w.id, "version": w.version},
@@ -882,6 +909,7 @@ async def force_debit(
                     "available_balance": to_decimal128(new_balance),
                     "settlement_outstanding": to_decimal128(new_outstanding),
                     "total_written_off": to_decimal128(new_written_off),
+                    "settlement_provisional": to_decimal128(new_provisional),
                     "version": (w.version or 0) + 1,
                 }
             },
@@ -1096,6 +1124,19 @@ async def release_margin(user_id: str | PydanticObjectId, amount: Decimal | floa
         )
         return
 
+    # ── Close-ordering guard (every close path routes through here) ────
+    # The freed cash repays any shortfall that was booked only because this
+    # very margin was still locked (CL02250047: a COPPER loss booked ₹16,475
+    # of settlement 0.754 s before the ZINC sibling freed ₹75,000). The
+    # stop-out batch had its own epilogue for this; SL, TP and user-initiated
+    # closes — i.e. essentially every close — did not. No-op when there is no
+    # provisional marker, and a genuine shortfall is left intact.
+    if to_decimal(w.settlement_provisional) > ZERO:
+        try:
+            await net_phantom_settlement(user_id)
+        except Exception:  # pragma: no cover — must never fail a close
+            logger.exception("net_phantom_on_release_failed user=%s", user_id)
+
     asyncio.create_task(
         _publish_wallet_event(
             user_id,
@@ -1108,60 +1149,86 @@ async def release_margin(user_id: str | PydanticObjectId, amount: Decimal | floa
 
 async def net_phantom_settlement(
     user_id: str | PydanticObjectId,
-    settlement_before: Decimal | float | int | str,
+    settlement_before: Decimal | float | int | str | None = None,
 ) -> WalletTransaction | None:
-    """Reverse close-ordering *phantom* settlement after a multi-position
-    force-close (stop-out).
+    """Reverse close-ordering *phantom* settlement.
 
-    When a stop-out flattens several positions, each closes in its own
+    When several positions close back to back, each closes in its own
     `execute_market_order` call. A loss-making position that happens to
     close BEFORE a margin-heavy sibling books its realised loss to
-    `settlement_outstanding` — because at that instant `available_balance`
-    is still low (the sibling's margin hasn't been released yet). Moments
-    later the sibling closes, its margin floods back into
-    `available_balance`, and the wallet ends up in a contradictory state:
-    a high `available_balance` AND a `settlement_outstanding` that the
-    freed margin could have covered. Net equity (available − settlement)
-    is correct, but the split is wrong — and it makes an admin think the
-    user "kept too much" (the CL15362105 / MITESH incident, where an admin
-    manually clawed ₹2,000 after seeing an inflated ₹2,316 balance).
+    `settlement_outstanding` / `total_written_off` — because at that instant
+    `available_balance` is still low (the sibling's margin hasn't been
+    released yet). Moments later the sibling closes, its margin floods back
+    into `available_balance`, and the wallet ends up in a contradictory
+    state: a high `available_balance` AND a shortfall that the freed margin
+    could have covered. Net equity (available − settlement) is correct, but
+    the split is wrong — and it makes an admin think the user "kept too
+    much" (the CL15362105 / MITESH incident, where an admin manually clawed
+    ₹2,000 after seeing an inflated ₹2,316 balance; and CL02250047 on
+    27-Nov, where a COPPER loss booked ₹16,475 of shortfall 0.754 s before
+    the ZINC sibling released ₹75,000 of margin).
 
-    This nets ONLY the settlement booked during the just-finished batch
-    (`current_outstanding − settlement_before`) and ONLY up to the cash
-    now sitting in `available_balance`. Pre-existing settlement and a
-    genuine capital-exhausted shortfall (no available left to cover it)
-    are left untouched — so this does NOT re-introduce the deliberately
-    removed "recover settlement from future deposits" behaviour. It is
-    net-neutral on equity: available_balance and settlement_outstanding
-    drop by the same amount. Writes one SETTLEMENT_OUTSTANDING_RECOVERY
-    ledger row so the correction is auditable.
+    Called with no `settlement_before` — the shared guard, run from
+    `release_margin`, i.e. on EVERY close path — it nets only
+    `Wallet.settlement_provisional`: the slice of the shortfall that was
+    booked while margin was still locked on other open positions. Called
+    with a `settlement_before` snapshot it nets what a batch booked
+    (`current_outstanding − settlement_before`); that's the legacy
+    stop-out/batch epilogue, now a belt-and-braces no-op in front of the
+    shared guard.
+
+    Either way the net is capped by the cash actually sitting in
+    `available_balance`, so a genuine capital-exhausted shortfall (nothing
+    came back) is left intact and the house keeps its write-off. Once
+    `used_margin` hits 0 every position is flat, so any surviving
+    provisional marker is genuine and is cleared — this never decays into
+    the deliberately removed "recover settlement from future deposits"
+    behaviour. Net-neutral on equity; writes one
+    SETTLEMENT_OUTSTANDING_RECOVERY ledger row so the correction is
+    auditable.
 
     ATOMIC (version-guarded): the net is applied with an optimistic-
     concurrency loop so it can never lose to / be lost by a concurrent
-    `release_margin` / `adjust` still finishing the same stop-out batch —
+    `release_margin` / `adjust` still finishing the same close batch —
     the exact race that let the phantom survive uncorrected before.
     """
-    sb = to_decimal(settlement_before)
     coll = Wallet.get_motor_collection()
     avail = outstanding = recover = new_avail = new_out = ZERO
     for _ in range(8):
         w = await get_or_create(user_id)
         avail = to_decimal(w.available_balance)
         outstanding = to_decimal(w.settlement_outstanding)
-        created = sub(outstanding, sb)  # booked this batch
-        if created <= ZERO or avail <= ZERO:
-            return None
-        recover = min(created, avail)
-        if recover <= ZERO:
+        written_off = to_decimal(w.total_written_off)
+        provisional = to_decimal(w.settlement_provisional)
+        booked = add(outstanding, written_off)
+        if settlement_before is None:
+            created = min(provisional, booked)
+        else:
+            # Legacy batch form: only `settlement_outstanding` was snapshotted.
+            created = min(sub(outstanding, to_decimal(settlement_before)), outstanding)
+        recover = min(created, avail) if created > ZERO and avail > ZERO else ZERO
+        # Everything flat → whatever is left over is a GENUINE shortfall and
+        # must stop being reclaimable from later credits.
+        new_provisional = (
+            ZERO
+            if to_decimal(w.used_margin) <= ZERO
+            else max(sub(provisional, recover), ZERO)
+        )
+        if recover <= ZERO and new_provisional == provisional:
             return None
         new_avail = sub(avail, recover)
-        new_out = sub(outstanding, recover)
+        # Give the user's own debt back before the house's write-off.
+        from_outstanding = min(recover, outstanding)
+        new_out = sub(outstanding, from_outstanding)
+        new_written_off = sub(written_off, sub(recover, from_outstanding))
         res = await coll.update_one(
             {"_id": w.id, "version": w.version},
             {
                 "$set": {
                     "available_balance": to_decimal128(new_avail),
                     "settlement_outstanding": to_decimal128(new_out),
+                    "total_written_off": to_decimal128(new_written_off),
+                    "settlement_provisional": to_decimal128(new_provisional),
                 },
                 "$inc": {"version": 1},
             },
@@ -1175,16 +1242,19 @@ async def net_phantom_settlement(
         )
         return None
 
+    if recover <= ZERO:
+        return None
+
     txn = WalletTransaction(
         user_id=w.user_id,
         transaction_type=TransactionType.SETTLEMENT_OUTSTANDING_RECOVERY,
         amount=Decimal128(str(-recover)),
         balance_before=Decimal128(str(avail)),
         balance_after=Decimal128(str(new_avail)),
-        reference_type="STOP_OUT",
+        reference_type="CLOSE",
         narration=(
             f"Phantom settlement ₹{recover} netted against margin freed in the "
-            f"same stop-out close (close-ordering correction)"
+            f"same close (close-ordering correction)"
         ),
         status=TransactionStatus.COMPLETED,
     )
