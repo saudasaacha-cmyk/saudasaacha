@@ -833,7 +833,19 @@ def build_full_tradebook_pdf(user, payload: dict) -> bytes:
         ("Balance", f"{_rupee()}{_num(fin.get('balance', 0)):,.2f}"),
         ("Credit", f"{_rupee()}{_num(fin.get('credit', 0)):,.2f}"),
         ("Equity", f"{_rupee()}{_num(fin.get('equity', 0)):,.2f}"),
-        ("Total PnL", f"{_rupee()}{_num(fin.get('total_pnl', 0)):,.2f}"),
+        # "Open PnL", not "Total PnL". `fin['total_pnl']` is the FLOATING P&L
+        # of positions still open right now — it reads 0.00 whenever the book
+        # is flat, however much the client made over the period. Labelled
+        # "Total PnL" it looked like a broken report next to 13 pages of
+        # closed trades and lakhs of brokerage paid.
+        ("Open PnL", f"{_rupee()}{_num(fin.get('total_pnl', 0)):,.2f}"),
+        # The period's realised P&L: the SAME `total_pnl` already printed in
+        # the Closed Transactions "Totals" row above, reused rather than
+        # recomputed so the two can never disagree. Deliberately NOT
+        # `Wallet.realized_pnl` — that is lifetime, and a lifetime figure in a
+        # date-filtered report is how the Users-list / dashboard mismatch
+        # happened (commit b60f895).
+        ("Realized PnL", f"{_rupee()}{total_pnl:,.2f}"),
         ("Used Margin", f"{_rupee()}{_num(fin.get('used_margin', 0)):,.2f}"),
         ("Holding Margin", f"{_rupee()}{_num(fin.get('holding_margin', 0)):,.2f}"),
         ("Free Margin", f"{_rupee()}{_num(fin.get('free_margin', 0)):,.2f}"),
