@@ -546,6 +546,12 @@ def build_tax_pdf(user, payload: dict) -> bytes:
     return buf.getvalue()
 
 
+# Financial Standings is a 12-tile grid: cash, then P&L, then margin, four to
+# a row. It was 5-wide with 9 tiles, which left one cell blank and split the
+# P&L figures across two rows.
+_FIN_COLS = 4
+
+
 def build_full_tradebook_pdf(user, payload: dict) -> bytes:
     """ARK Trader-style comprehensive tradebook PDF (landscape A4).
 
@@ -829,6 +835,15 @@ def build_full_tradebook_pdf(user, payload: dict) -> bytes:
     fin = payload.get("financial", {})
     elems.append(Paragraph("<b>Financial Standings</b>", styles["h2"]))
 
+    settle_absorbed = _num(payload.get("settlement_absorbed", 0))
+    net_realised = total_pnl - total_brokerage
+
+    # Twelve tiles over four columns, grouped cash / P&L / margin. The middle
+    # row is the whole arithmetic a client argues about, in order:
+    #   Realized - Brokerage = Net Realized, and Settlement is what the house
+    #   paid on top. Net Realized + Settlement is the balance movement, which
+    #   is the sum a client computes from their statement and then cannot
+    #   reconcile against a P&L figure that silently nets the shortfall off.
     fin_items = [
         ("Balance", f"{_rupee()}{_num(fin.get('balance', 0)):,.2f}"),
         ("Credit", f"{_rupee()}{_num(fin.get('credit', 0)):,.2f}"),
@@ -843,14 +858,19 @@ def build_full_tradebook_pdf(user, payload: dict) -> bytes:
         # the Closed Transactions "Totals" row above, reused rather than
         # recomputed so the two can never disagree. Deliberately NOT
         # `Wallet.realized_pnl` — that is lifetime, and a lifetime figure in a
-        # date-filtered report is how the Users-list / dashboard mismatch
-        # happened (commit b60f895).
+        # date-filtered report is exactly the mismatch fixed in b60f895.
+        # It is GROSS: brokerage is the next tile and Net Realized the one after.
         ("Realized PnL", f"{_rupee()}{total_pnl:,.2f}"),
+        ("Brokerage Paid", f"{_rupee()}{total_brokerage:,.2f}"),
+        ("Net Realized", f"{_rupee()}{net_realised:,.2f}"),
+        # Loss the wallet could not cover, absorbed by the house. Without this
+        # tile the client sees Net Realized, subtracts it from their balance
+        # movement, finds a gap, and calls the report wrong.
+        ("Settlement (house paid)", f"{_rupee()}{settle_absorbed:,.2f}"),
         ("Used Margin", f"{_rupee()}{_num(fin.get('used_margin', 0)):,.2f}"),
         ("Holding Margin", f"{_rupee()}{_num(fin.get('holding_margin', 0)):,.2f}"),
         ("Free Margin", f"{_rupee()}{_num(fin.get('free_margin', 0)):,.2f}"),
         ("Margin Level", fin.get("margin_level", "0.00%")),
-        ("Brokerage Paid", f"{_rupee()}{total_brokerage:,.2f}"),
     ]
 
     td_fin = ParagraphStyle(
@@ -866,16 +886,16 @@ def build_full_tradebook_pdf(user, payload: dict) -> bytes:
             td_fin,
         )
         fin_row.append(cell)
-        if len(fin_row) == 5:
+        if len(fin_row) == _FIN_COLS:
             fin_data.append(fin_row)
             fin_row = []
     if fin_row:
-        while len(fin_row) < 5:
+        while len(fin_row) < _FIN_COLS:
             fin_row.append(Paragraph("", td_fin))
         fin_data.append(fin_row)
 
-    cw = page_w / 5
-    fin_tbl = Table(fin_data, colWidths=[cw] * 5)
+    cw = page_w / _FIN_COLS
+    fin_tbl = Table(fin_data, colWidths=[cw] * _FIN_COLS)
     fin_tbl.setStyle(TableStyle([
         ("LEFTPADDING", (0, 0), (-1, -1), 4),
         ("RIGHTPADDING", (0, 0), (-1, -1), 4),
@@ -886,6 +906,33 @@ def build_full_tradebook_pdf(user, payload: dict) -> bytes:
         ("BACKGROUND", (0, 0), (-1, -1), ARK_GREEN_SOFT),
     ]))
     elems.append(fin_tbl)
+    elems.append(Spacer(1, 8))
+
+    # ── Section 6: Settlement — short margin ───────────────────────
+    # Only printed when it happened; a clean account should not carry a
+    # section explaining a shortfall it never had.
+    settlements = payload.get("settlements", [])
+    if settlements:
+        elems.append(Paragraph("<b>Settlement \u2014 Short Margin</b>", styles["h2"]))
+        elems.append(Paragraph(
+            "Closes whose loss was larger than the balance available at that "
+            "moment. The wallet stops at zero \u2014 it never goes negative \u2014 and "
+            "the shortfall below is settled separately, so these amounts are "
+            "part of the realised P&amp;L above but never left the balance.",
+            styles["subtitle"],
+        ))
+        st_headers = ["Time", "Settlement", "Script", "Ticket Id", "Amount"]
+        _st = [9, 7, 9, 7, 7]
+        st_widths = [page_w * w / sum(_st) for w in _st]
+        st_rows = [[
+            r.get("time", ""), r.get("kind", ""), r.get("script", ""),
+            str(r.get("ticket_id", "")), f"{_num(r.get('amount')):,.2f}",
+        ] for r in settlements]
+        elems.append(_ark_table(
+            st_headers, st_rows, st_widths,
+            ["", "", "", "Absorbed by house", f"{settle_absorbed:,.2f}"],
+        ))
+        elems.append(Spacer(1, 8))
 
     elems.append(Spacer(1, 10))
     elems.append(Paragraph(

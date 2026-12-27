@@ -582,6 +582,11 @@ async def tradebook_full_pdf(
     free_margin = equity - used_margin
     margin_level = (equity / used_margin * 100) if used_margin > 0 else 0
 
+    # Shortfalls the wallet could not pay — see `settlement_rows`. Reuses
+    # `all_txs`, already fetched above for this same window.
+    from app.services.tradebook_builder import settlement_rows
+    settlements, settlement_absorbed = await settlement_rows(all_txs)
+
     payload = {
         "from_label": from_date.strftime("%Y-%m-%d") if from_date else "Beginning",
         "to_label": to_date.strftime("%Y-%m-%d") if to_date else "Now",
@@ -598,6 +603,8 @@ async def tradebook_full_pdf(
             "margin_level": f"{margin_level:.2f}%",
         },
         "total_brokerage": sum_brokerage,
+        "settlements": settlements,
+        "settlement_absorbed": settlement_absorbed,
         "admin_brand_name": "",
     }
 

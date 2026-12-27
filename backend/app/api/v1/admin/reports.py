@@ -358,6 +358,11 @@ async def tradebook_pdf(
     from_label = from_date.strftime("%Y-%m-%d") if from_date else "Beginning"
     to_label = to_date.strftime("%Y-%m-%d") if to_date else "Now"
 
+    # Shortfalls the wallet could not pay. Built from `all_txs`, already
+    # fetched above for the same window, so this costs one Order lookup.
+    from app.services.tradebook_builder import settlement_rows
+    settlements, settlement_absorbed = await settlement_rows(all_txs)
+
     payload = {
         "from_label": from_label,
         "to_label": to_label,
@@ -368,6 +373,8 @@ async def tradebook_pdf(
         "pending_orders": pending_orders,
         "financial": financial,
         "total_brokerage": total_brokerage,
+        "settlements": settlements,
+        "settlement_absorbed": settlement_absorbed,
         "admin_brand_name": admin_brand_name,
     }
 

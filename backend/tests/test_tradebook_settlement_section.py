@@ -1,0 +1,152 @@
+"""The trade book must show the shortfall the wallet could not pay.
+
+A client closed Rs 81,930 of BTCUSD loss against Rs 14,140.76 of balance.
+The wallet floored at zero and Rs 67,789.24 was settled by the house. The
+statement showed neither the shortfall nor any hint of it, so the client
+read the balance movement, read the P&L, found a gap exactly that size and
+concluded the figures were invented. These tests pin the row, the tile and
+the arithmetic that closes that gap.
+"""
+
+import re
+from datetime import UTC, datetime
+
+import pytest
+
+from app.services import report_pdf_service
+from app.services.tradebook_builder import settlement_rows
+
+
+class _User:
+    user_code = "CL02250047"
+    full_name = "Shri Ganesh"
+    email = "x@example.com"
+    phone = None
+
+
+class _Tx:
+    """A wallet transaction with no ORDER reference, so no database is touched."""
+
+    def __init__(self, kind, amount, when=None, ref=None):
+        self.transaction_type = kind
+        self.amount = amount
+        self.created_at = when or datetime(2026, 12, 22, 16, 6, tzinfo=UTC)
+        self.reference_type = "POSITION"
+        self.reference_id = ref
+
+
+def _payload(closed, settlements, absorbed, brokerage=2_22_883.07):
+    return {
+        "closed_transactions": closed,
+        "opened_deals": [], "pending_orders": [], "money_totals": {},
+        "financial": {
+            "balance": 15_29_367.60, "credit": 0.0, "equity": 15_29_367.60,
+            "total_pnl": 0.0, "used_margin": 0.0, "holding_margin": 0.0,
+            "free_margin": 15_29_367.60, "margin_level": "0.00%",
+        },
+        "total_brokerage": brokerage,
+        "settlements": settlements,
+        "settlement_absorbed": absorbed,
+        "generated_on": "27 Dec 2026, 15:42 IST", "brand_name": "KUBER",
+    }
+
+
+def _cells(monkeypatch, payload) -> list[str]:
+    seen: list[str] = []
+    real = report_pdf_service.Paragraph
+
+    def _spy(text, *a, **kw):
+        seen.append(str(text))
+        return real(text, *a, **kw)
+
+    monkeypatch.setattr(report_pdf_service, "Paragraph", _spy)
+    assert report_pdf_service.build_full_tradebook_pdf(_User(), payload)[:4] == b"%PDF"
+    return seen
+
+
+def _tile(cells: list[str], label: str) -> float:
+    for c in cells:
+        if f"<b>{label}</b>" in c:
+            m = re.search(r"size='10'>\s*(?:\u20b9|Rs\.?)?\s*([-\d,\.]+)", c)
+            assert m, f"no value in {label!r}: {c}"
+            return float(m.group(1).replace(",", ""))
+    raise AssertionError(f"no Financial Standings tile labelled {label!r}")
+
+
+_WEEK_CLOSES = [
+    {"time": "22-Dec", "brokerage": 2_22_883.07, "total_pnl": 11_67_276.00},
+]
+_WEEK_SETTLE = [
+    {"time": "21-Dec 16:31", "kind": "House paid", "script": "XAUUSD",
+     "ticket_id": "0706efcc", "amount": 13_359.92},
+    {"time": "22-Dec 16:06", "kind": "House paid", "script": "BTCUSD",
+     "ticket_id": "52c8f63d", "amount": 67_789.24},
+]
+
+
+# ── the helper ───────────────────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_writeoffs_are_summed_and_dues_are_listed_but_not_charged_to_the_house():
+    rows, absorbed = await settlement_rows([
+        _Tx("SETTLEMENT_WRITEOFF", "-67789.24"),
+        _Tx("SETTLEMENT_OUTSTANDING_BOOKED", "-16475.00"),
+        _Tx("PNL", "-14140.76"),
+    ])
+    assert [r["kind"] for r in rows] == ["House paid", "Carried as dues"]
+    # The dues row is the client's debt, not money the house is out of pocket.
+    assert absorbed == 67_789.24
+
+
+@pytest.mark.asyncio
+async def test_a_recovery_gives_the_house_its_money_back():
+    _, absorbed = await settlement_rows([
+        _Tx("SETTLEMENT_WRITEOFF", "-10000.00"),
+        _Tx("SETTLEMENT_OUTSTANDING_RECOVERY", "4000.00"),
+    ])
+    assert absorbed == 6_000.00
+
+
+@pytest.mark.asyncio
+async def test_a_clean_account_produces_nothing():
+    assert await settlement_rows([_Tx("PNL", "500"), _Tx("CHARGES", "-10")]) == ([], 0.0)
+
+
+# ── the rendered statement ───────────────────────────────────────────
+def test_the_shortfall_is_named_in_the_statement(monkeypatch):
+    cells = _cells(monkeypatch, _payload(_WEEK_CLOSES, _WEEK_SETTLE, 81_149.16))
+    joined = "\n".join(cells)
+    assert "Short Margin" in joined
+    assert "never goes negative" in joined, (
+        "the client's first question was whether the balance went minus; the "
+        "statement has to answer it on the page"
+    )
+    assert _tile(cells, "Settlement (house paid)") == 81_149.16
+
+
+def test_net_realized_is_gross_minus_brokerage(monkeypatch):
+    cells = _cells(monkeypatch, _payload(_WEEK_CLOSES, [], 0.0))
+    gross, brok = _tile(cells, "Realized PnL"), _tile(cells, "Brokerage Paid")
+    assert gross == 11_67_276.00
+    assert brok == 2_22_883.07
+    assert _tile(cells, "Net Realized") == round(gross - brok, 2)
+
+
+def test_net_realized_plus_settlement_is_the_balance_movement(monkeypatch):
+    """The sum the client does by hand. If these two tiles do not close the
+    gap against their own statement, the report reads as wrong again."""
+    cells = _cells(monkeypatch, _payload(_WEEK_CLOSES, _WEEK_SETTLE, 84_935.67))
+    moved = _tile(cells, "Net Realized") + _tile(cells, "Settlement (house paid)")
+    # 11,67,276.00 - 2,22,883.07 + 84,935.67, i.e. the week's balance growth.
+    assert round(moved, 2) == 10_29_328.60
+
+
+def test_a_clean_account_gets_no_settlement_section(monkeypatch):
+    joined = "\n".join(_cells(monkeypatch, _payload(_WEEK_CLOSES, [], 0.0)))
+    assert "Short Margin" not in joined
+    assert "never goes negative" not in joined
+
+
+def test_every_settled_trade_is_listed_by_script(monkeypatch):
+    joined = "\n".join(_cells(monkeypatch, _payload(_WEEK_CLOSES, _WEEK_SETTLE, 81_149.16)))
+    for frag in ("BTCUSD", "XAUUSD", "67,789.24", "13,359.92", "Absorbed by house"):
+        assert frag in joined, f"{frag!r} missing from the settlement section"

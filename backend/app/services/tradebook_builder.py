@@ -102,3 +102,69 @@ async def fifo_closed_rows(
         )
 
     return rows, round(net_pnl, 2), round(sum_brokerage, 2)
+
+
+# ── Settlement (short margin) ───────────────────────────────────────
+# Rows for the trade book's closing section, and the figure that reconciles
+# it: when a losing close is bigger than the wallet can pay, the wallet floors
+# at zero and the shortfall is booked separately. Those rows never move cash,
+# so a reader comparing "P&L" against the balance finds a gap exactly this
+# size and concludes the report is broken. CL02250047 on 22-Dec: a Rs 81,930
+# BTCUSD loss against Rs 14,140.76 of balance left Rs 67,789.24 here.
+SETTLEMENT_TYPES: tuple[str, ...] = (
+    "SETTLEMENT_WRITEOFF",
+    "SETTLEMENT_OUTSTANDING_BOOKED",
+    "SETTLEMENT_OUTSTANDING_RECOVERY",
+)
+
+# What each row means in the client's words, not the ledger's.
+_SETTLEMENT_LABEL = {
+    "SETTLEMENT_WRITEOFF": "House paid",
+    "SETTLEMENT_OUTSTANDING_BOOKED": "Carried as dues",
+    "SETTLEMENT_OUTSTANDING_RECOVERY": "Recovered",
+}
+
+
+async def settlement_rows(txs: list[Any]) -> tuple[list[dict[str, Any]], float]:
+    """Settlement rows for the period, newest last, plus the net shortfall.
+
+    `txs` is the wallet-transaction list the caller already fetched for the
+    same window — no second query for them. Script names come from one batched
+    Order lookup, because `narration` carries the symbol only as prose and
+    parsing it back out would break the first time the wording changes.
+
+    The returned total is what the house ABSORBED (write-offs net of anything
+    later recovered); dues carried against the client are listed in the rows
+    but excluded, since the house is not out of pocket for those.
+    """
+    from app.models.order import Order
+
+    rows = [t for t in txs if getattr(t.transaction_type, "value", t.transaction_type)
+            in SETTLEMENT_TYPES]
+    if not rows:
+        return [], 0.0
+
+    order_ids = [t.reference_id for t in rows
+                 if getattr(t, "reference_type", None) == "ORDER" and t.reference_id]
+    symbols: dict[str, str] = {}
+    if order_ids:
+        for o in await Order.find({"_id": {"$in": order_ids}}).to_list():
+            symbols[str(o.id)] = o.instrument.symbol
+
+    out: list[dict[str, Any]] = []
+    absorbed = 0.0
+    for t in sorted(rows, key=lambda r: r.created_at):
+        kind = getattr(t.transaction_type, "value", t.transaction_type)
+        amt = abs(float(str(t.amount)))
+        if kind == "SETTLEMENT_WRITEOFF":
+            absorbed += amt
+        elif kind == "SETTLEMENT_OUTSTANDING_RECOVERY":
+            absorbed -= amt
+        out.append({
+            "time": _fmt_dt(t.created_at),
+            "kind": _SETTLEMENT_LABEL.get(kind, kind),
+            "script": symbols.get(str(t.reference_id), ""),
+            "ticket_id": str(t.reference_id)[-8:] if t.reference_id else "",
+            "amount": amt,
+        })
+    return out, round(absorbed, 2)
