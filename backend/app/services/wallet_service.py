@@ -1696,6 +1696,7 @@ async def summary(user_id: str | PydanticObjectId) -> dict[str, Any]:
         "bonus_locked": str(bonus_locked),
         "available_free": str(available_free),
         "settlement_outstanding": str(w.settlement_outstanding),
+        "total_written_off": str(w.total_written_off),
         "total_deposits": str(w.total_deposits),
         "total_withdrawals": str(w.total_withdrawals),
         "total_brokerage": str(w.total_brokerage),

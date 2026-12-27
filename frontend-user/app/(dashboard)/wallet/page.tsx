@@ -514,6 +514,10 @@ export default function WalletPage() {
         />
       </section>
 
+      {/* Settled shortfall — the answer to "my loss was bigger than my
+          account, where did the rest go?". Renders only when it happened. */}
+      <SettledCard amount={summary?.total_written_off} />
+
       {/* Bonus credit tile — renders only when the user has bonus credit /
           active bonuses (inert while the feature is off). */}
       <BonusCard credit={summary?.bonus_free ?? summary?.credit} />
@@ -1414,6 +1418,30 @@ function HeroStat({ label, value }: { label: string; value: string }) {
       <div className="text-[10px] uppercase tracking-wider opacity-75">{label}</div>
       <div className="mt-0.5 font-tabular text-sm font-semibold">{value}</div>
     </div>
+  );
+}
+
+function SettledCard({ amount }: { amount?: string | number | null }) {
+  const value = Number(amount ?? 0);
+  // A clean account must not carry a card explaining a shortfall it never had.
+  if (!Number.isFinite(value) || value <= 0) return null;
+  return (
+    <section className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4">
+      <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-300">
+        Settled — short margin
+      </div>
+      <div className="mt-1 font-tabular text-xl font-bold text-amber-700 dark:text-amber-300">
+        {formatINR(value)}
+      </div>
+      {/* The balance stopping dead at zero is what the client sees; this is
+          the only place that says why, and that nothing is owed on it. */}
+      <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
+        On some closes your loss was larger than the balance available at that
+        moment. Your wallet stops at zero — it never goes negative — and this
+        amount was settled separately. <strong>You do not owe this.</strong>{" "}
+        Each one is listed in your Ledger.
+      </p>
+    </section>
   );
 }
 

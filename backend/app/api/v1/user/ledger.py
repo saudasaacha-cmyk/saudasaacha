@@ -65,7 +65,23 @@ _LABELS: dict[TransactionType, str] = {
     TransactionType.PNL_SHARING_RECEIPT: "P&L sharing receipt",
     TransactionType.SETTLEMENT_OUTSTANDING_BOOKED: "Settlement booked",
     TransactionType.SETTLEMENT_OUTSTANDING_RECOVERY: "Settlement recovered",
+    # Phrased as "settled", not "written off": to the client this row is the
+    # answer to "my loss was bigger than my account — where did the rest go?",
+    # and nothing is owed on it. It carries no cash (balance_before equals
+    # balance_after), which is exactly why the balance appears to stop dead at
+    # zero with no explanation when the row is hidden.
+    TransactionType.SETTLEMENT_WRITEOFF: "Settled (short margin)",
 }
+
+# Both ways a shortfall can be recorded. WRITEOFF is the default (the house
+# absorbs it); BOOKED is the same money carried as a debt instead. Either one
+# means the same thing to the client — the loss ran past the balance — so the
+# ledger treats them alike.
+_SHORTFALL_TYPES: frozenset[TransactionType] = frozenset({
+    TransactionType.SETTLEMENT_OUTSTANDING_BOOKED,
+    TransactionType.SETTLEMENT_WRITEOFF,
+})
+
 
 # Manual balance changes an ADMIN makes on a user's wallet (the admin
 # `wallet-adjust` action defaults to ADJUSTMENT and also offers BONUS / PENALTY
@@ -183,13 +199,11 @@ async def ledger(
             opening = float(str(t.balance_before))
         closing = float(str(t.balance_after))
 
-        is_settlement = (
-            t.transaction_type == TransactionType.SETTLEMENT_OUTSTANDING_BOOKED
-        )
+        is_settlement = t.transaction_type in _SHORTFALL_TYPES
         if is_settlement:
-            # Magnitude of the booking — d is always negative on
-            # SETTLEMENT_OUTSTANDING_BOOKED rows, so abs() picks up
-            # the right number for the summary card.
+            # Magnitude of the booking — d is always negative on both
+            # shortfall rows, so abs() picks up the right number for the
+            # summary card.
             total_settlement_booked += abs(d)
 
         label = _LABELS.get(t.transaction_type, t.transaction_type.value)

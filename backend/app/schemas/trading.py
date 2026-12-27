@@ -225,6 +225,11 @@ class WalletSummary(BaseModel):
     bonus_locked: str = "0"    # bonus tied up in open margin
     available_free: str = "0"  # real free cash, floored at 0 (never negative)
     settlement_outstanding: str = "0"
+    # Loss the wallet could not cover, settled instead of carried as a debt.
+    # Shown to the client so a balance that stopped at zero explains itself —
+    # it is the one number that answers "my loss was bigger than my account,
+    # where did the rest go?". Nothing is owed on it.
+    total_written_off: str = "0"
     total_deposits: str
     total_withdrawals: str
     total_brokerage: str

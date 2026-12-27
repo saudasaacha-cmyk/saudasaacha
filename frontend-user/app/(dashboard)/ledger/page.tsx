@@ -32,6 +32,11 @@ const VISIBLE_TYPES = new Set<string>([
   "WITHDRAWAL",
   "SETTLEMENT_OUTSTANDING_BOOKED",
   "SETTLEMENT_OUTSTANDING_RECOVERY",
+  // The shortfall the house settled instead of carrying as a debt. This is
+  // the DEFAULT of the two shortfall types (negative-balance protection is
+  // on), so leaving it out hid the only settlement most accounts ever get:
+  // the balance stopped at zero with no row anywhere saying why.
+  "SETTLEMENT_WRITEOFF",
   // Admin manual wallet changes — the backend relabels these to
   // "Deposit by admin" / "Withdrawal by admin" by direction.
   "ADJUSTMENT",

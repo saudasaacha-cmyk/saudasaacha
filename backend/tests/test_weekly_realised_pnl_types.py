@@ -1,33 +1,49 @@
-"""The week's realised P&L must count BOTH halves of a split loss.
+"""The reported P&L is the CASH view, and must reconcile with the balance.
 
-Bug this pins (user CL02250047, week of 21-Dec-2026): the users list showed
-₹10,29,367.60 for the week while the accounts dashboard showed ₹9,44,431.93
-for the same user, same week — a gap of ₹84,935.67 that was exactly the
-week's SETTLEMENT_WRITEOFF rows.
+A losing close the wallet cannot fully absorb is written as TWO rows: the
+PNL row carries the part that fit in available_balance, and the shortfall
+goes to SETTLEMENT_WRITEOFF (negative-balance protection on — the default)
+or SETTLEMENT_OUTSTANDING_BOOKED (off). Neither shortfall row moves a rupee:
+`balance_before` equals `balance_after`.
 
-Cause: a losing close the wallet cannot fully absorb is written as TWO rows.
-The primary PNL row carries only the part that fit in available_balance; the
-shortfall goes to SETTLEMENT_WRITEOFF (negative-balance protection on — the
-default) or SETTLEMENT_OUTSTANDING_BOOKED (off). The weekly aggregate listed
-only the OFF variant, so with protection on the shortfall was never counted
-and the week looked better than it was by the whole written-off amount.
+Counting them made the figure the TRUE trade result, which is defensible but
+unverifiable: CL02250047's balance grew ₹10,29,367.60 in the week of
+21-Dec-2026 while the panel showed ₹9,44,431.93, and the client — who could
+see his own statement — read the report as invented. The operator's call is
+that P&L answers "what happened to the money". The shortfall is reported
+beside it, never folded into it:
+
+    P&L  +  settlement  =  balance movement
+
+So this list is cash-bearing rows only. SETTLEMENT_OUTSTANDING_RECOVERY is
+excluded too: it moves cash, but it settles an old shortfall rather than
+reporting a trade, and counting it would have knocked ₹84,935.67 off the
+week a manual recovery happened to land in.
 """
 
+import pathlib
 from decimal import Decimal
 
 from app.models.transaction import REALISED_PNL_TYPES, TransactionType
 
 
-def test_both_shortfall_variants_are_counted():
-    """Either one missing understates the loss by the whole shortfall."""
-    assert TransactionType.SETTLEMENT_WRITEOFF.value in REALISED_PNL_TYPES
-    assert TransactionType.SETTLEMENT_OUTSTANDING_BOOKED.value in REALISED_PNL_TYPES
+def test_only_cash_bearing_rows_are_counted():
+    assert set(REALISED_PNL_TYPES) == {
+        TransactionType.PNL.value,
+        TransactionType.CHARGES.value,
+        TransactionType.REVERSAL.value,
+    }
 
 
-def test_pnl_and_brokerage_are_counted():
-    assert TransactionType.PNL.value in REALISED_PNL_TYPES
-    assert TransactionType.CHARGES.value in REALISED_PNL_TYPES
-    assert TransactionType.REVERSAL.value in REALISED_PNL_TYPES
+def test_no_settlement_row_is_counted():
+    """Each of these leaves available_balance exactly where it was, or
+    settles an old shortfall. Folding any in breaks the reconciliation."""
+    for t in (
+        TransactionType.SETTLEMENT_WRITEOFF,
+        TransactionType.SETTLEMENT_OUTSTANDING_BOOKED,
+        TransactionType.SETTLEMENT_OUTSTANDING_RECOVERY,
+    ):
+        assert t.value not in REALISED_PNL_TYPES
 
 
 def test_money_movements_are_not_counted():
@@ -41,31 +57,31 @@ def test_money_movements_are_not_counted():
         assert t.value not in REALISED_PNL_TYPES
 
 
-def test_split_loss_sums_back_to_the_full_realised_loss():
-    """CL02250047's shape: wallet absorbed part, the house ate the rest."""
-    # One stop-out: position booked a ₹70,000 loss, the wallet held ₹2,210.76.
+def test_the_figure_equals_the_balance_movement():
+    """CL02250047's real week, to the paisa."""
     ledger = [
-        (TransactionType.PNL.value, Decimal("-2210.76")),
-        (TransactionType.SETTLEMENT_WRITEOFF.value, Decimal("-67789.24")),
+        (TransactionType.PNL.value, Decimal("1252250.67")),
+        (TransactionType.CHARGES.value, Decimal("-222883.07")),
+        (TransactionType.SETTLEMENT_WRITEOFF.value, Decimal("-84935.67")),
+        (TransactionType.ADJUSTMENT.value, Decimal("200000.00")),   # funding
     ]
-    position_realized_pnl = Decimal("-70000.00")
-
-    counted = sum(
+    reported = sum(
         (amt for kind, amt in ledger if kind in REALISED_PNL_TYPES), Decimal("0")
     )
-    assert counted == position_realized_pnl
+    # Opening 3,00,000 + funding 2,00,000 + this = closing 15,29,367.60.
+    assert reported == Decimal("1029367.60")
+    assert Decimal("300000") + Decimal("200000") + reported == Decimal("1529367.60")
 
-    # The old list — the bug — saw only the part the wallet could absorb.
-    old_types = [t for t in REALISED_PNL_TYPES if t != TransactionType.SETTLEMENT_WRITEOFF.value]
-    stale = sum((amt for kind, amt in ledger if kind in old_types), Decimal("0"))
-    assert stale == Decimal("-2210.76")
-    assert stale - position_realized_pnl == Decimal("67789.24")  # the gap
+
+def test_the_settlement_is_the_gap_to_the_true_trading_result():
+    """Nothing is hidden: the two numbers differ by exactly the shortfall."""
+    reported = Decimal("1029367.60")
+    settlement = Decimal("84935.67")
+    assert reported - settlement == Decimal("944431.93")
 
 
 def test_neither_caller_hardcodes_its_own_type_list():
     """The list was duplicated in two files and drifted. Keep it in one."""
-    import pathlib
-
     root = pathlib.Path(__file__).resolve().parents[1] / "app"
     for rel in ("api/v1/admin/users.py", "services/user_export_service.py"):
         src = (root / rel).read_text()

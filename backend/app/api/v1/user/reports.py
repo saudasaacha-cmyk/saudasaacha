@@ -584,8 +584,15 @@ async def tradebook_full_pdf(
 
     # Shortfalls the wallet could not pay — see `settlement_rows`. Reuses
     # `all_txs`, already fetched above for this same window.
-    from app.services.tradebook_builder import settlement_rows
+    from app.services.tradebook_builder import (
+        mark_settled_rows,
+        settlement_rows,
+    )
     settlements, settlement_absorbed = await settlement_rows(all_txs)
+    # Every leg of a short-margin close carries the remark, on the
+    # admin PDF and the user's own alike — the client asking why a
+    # loss ran past their balance is looking at THAT row.
+    mark_settled_rows(closed_rows, settlements)
 
     payload = {
         "from_label": from_date.strftime("%Y-%m-%d") if from_date else "Beginning",

@@ -686,10 +686,12 @@ def build_full_tradebook_pdf(user, payload: dict) -> bytes:
     ct_headers = [
         "Time", "Type", "Ticket Id", "Script", "Amt",
         "Side", "Open Price", "Close Price",
-        "DP/WD/AJ", "Brokerage", "Total PnL",
+        "DP/WD/AJ", "Brokerage", "Total PnL", "Remark",
     ]
-    # 11 cols, proportional to page_w — fills entire page
-    _ct = [8, 3.5, 7, 9, 4, 3.5, 7, 7, 7, 6, 7]
+    # 12 cols, proportional to page_w — fills entire page. "Remark" names the
+    # closes the wallet could not fully pay, so the row a client is arguing
+    # about says so on its own line instead of only in the section below.
+    _ct = [8, 3.5, 7, 9, 4, 3.5, 7, 7, 7, 6, 7, 8]
     _ct_sum = sum(_ct)
     ct_widths = [page_w * w / _ct_sum for w in _ct]
 
@@ -719,12 +721,13 @@ def build_full_tradebook_pdf(user, payload: dict) -> bytes:
             str(dp_wd),
             f"{brokerage:,.2f}" if brokerage else "0.00",
             pnl_str,
+            tx.get("comment", "") or "",
         ])
 
     totals_row = [
         "", "", "", "", "Totals", "", "", "",
         "", f"{total_brokerage_col:,.2f}",
-        f"{total_pnl:,.2f}",
+        f"{total_pnl:,.2f}", "",
     ]
 
     if ct_rows:
@@ -836,39 +839,41 @@ def build_full_tradebook_pdf(user, payload: dict) -> bytes:
     elems.append(Paragraph("<b>Financial Standings</b>", styles["h2"]))
 
     settle_absorbed = _num(payload.get("settlement_absorbed", 0))
-    net_realised = total_pnl - total_brokerage
+    # `total_pnl` from the Closed Transactions table is the TRUE trade result:
+    # it carries the whole loss, including the slice the wallet could not pay.
+    # Adding the shortfall back gives what actually moved through the balance,
+    # which is the figure reported everywhere now and the only one a client can
+    # check against their own statement. `Actual PnL` below puts the true
+    # number back on the page so nothing is lost by the choice.
+    realised_cash = total_pnl + settle_absorbed
+    net_realised = realised_cash - total_brokerage
+    actual_pnl = net_realised - settle_absorbed
 
-    # Twelve tiles over four columns, grouped cash / P&L / margin. The middle
-    # row is the whole arithmetic a client argues about, in order:
-    #   Realized - Brokerage = Net Realized, and Settlement is what the house
-    #   paid on top. Net Realized + Settlement is the balance movement, which
-    #   is the sum a client computes from their statement and then cannot
-    #   reconcile against a P&L figure that silently nets the shortfall off.
+    # Twelve tiles over four columns: cash, then P&L, then margin. The middle
+    # rows are the whole arithmetic a client argues about, in order —
+    #   Realized - Brokerage = Net Realized   (what the balance did)
+    #   Net Realized - Settlement = Actual PnL (what they really earned)
+    # `Holding Margin` used to sit here too and was dropped: both callers set
+    # it to the same value as `Used Margin`, so it printed the number twice.
     fin_items = [
         ("Balance", f"{_rupee()}{_num(fin.get('balance', 0)):,.2f}"),
         ("Credit", f"{_rupee()}{_num(fin.get('credit', 0)):,.2f}"),
         ("Equity", f"{_rupee()}{_num(fin.get('equity', 0)):,.2f}"),
-        # "Open PnL", not "Total PnL". `fin['total_pnl']` is the FLOATING P&L
-        # of positions still open right now — it reads 0.00 whenever the book
-        # is flat, however much the client made over the period. Labelled
-        # "Total PnL" it looked like a broken report next to 13 pages of
-        # closed trades and lakhs of brokerage paid.
+        # "Open PnL", not "Total PnL": `fin['total_pnl']` is the FLOATING P&L of
+        # positions still open, and reads 0.00 whenever the book is flat however
+        # much the client made. Labelled "Total PnL" it looked like a broken
+        # report next to 13 pages of closed trades and lakhs of brokerage.
         ("Open PnL", f"{_rupee()}{_num(fin.get('total_pnl', 0)):,.2f}"),
-        # The period's realised P&L: the SAME `total_pnl` already printed in
-        # the Closed Transactions "Totals" row above, reused rather than
-        # recomputed so the two can never disagree. Deliberately NOT
-        # `Wallet.realized_pnl` — that is lifetime, and a lifetime figure in a
-        # date-filtered report is exactly the mismatch fixed in b60f895.
-        # It is GROSS: brokerage is the next tile and Net Realized the one after.
-        ("Realized PnL", f"{_rupee()}{total_pnl:,.2f}"),
+        ("Realized PnL", f"{_rupee()}{realised_cash:,.2f}"),
         ("Brokerage Paid", f"{_rupee()}{total_brokerage:,.2f}"),
         ("Net Realized", f"{_rupee()}{net_realised:,.2f}"),
-        # Loss the wallet could not cover, absorbed by the house. Without this
-        # tile the client sees Net Realized, subtracts it from their balance
-        # movement, finds a gap, and calls the report wrong.
+        # What the wallet could not cover. Without this the client subtracts
+        # Net Realized from their balance movement, finds a gap, and calls the
+        # report wrong.
         ("Settlement (house paid)", f"{_rupee()}{settle_absorbed:,.2f}"),
+        # The true trading result, once the uncollected part is taken back out.
+        ("Actual PnL", f"{_rupee()}{actual_pnl:,.2f}"),
         ("Used Margin", f"{_rupee()}{_num(fin.get('used_margin', 0)):,.2f}"),
-        ("Holding Margin", f"{_rupee()}{_num(fin.get('holding_margin', 0)):,.2f}"),
         ("Free Margin", f"{_rupee()}{_num(fin.get('free_margin', 0)):,.2f}"),
         ("Margin Level", fin.get("margin_level", "0.00%")),
     ]

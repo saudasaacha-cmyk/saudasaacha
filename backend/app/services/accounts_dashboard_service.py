@@ -669,22 +669,29 @@ async def get_entity_users(
     items = []
     for u in users:
         uid = u.id
-        net_pnl = sum(
-            (_realised_inr(p, fallback_usd_inr) for p in pos_by_user[uid]),
-            Decimal("0"),
-        )
-        net_bkg = sum(
-            (abs(to_decimal(t.brokerage)) for t in trades_by_user[uid]),
-            Decimal("0"),
-        )
-        total_pnl = net_pnl - net_bkg
-
         wallet = wallet_by_user.get(uid)
         available_bal = to_decimal(wallet.available_balance) if wallet else Decimal("0")
         if has_date:
             written_off_val = written_off_by_user[uid]
         else:
             written_off_val = to_decimal(wallet.total_written_off) if wallet else Decimal("0")
+
+        # `Position.realized_pnl` is the TRUE trade result: it carries the whole
+        # loss, including the part the wallet could not pay. Adding the
+        # write-off back turns it into what actually moved through the balance,
+        # which is the figure shown everywhere now and the one a client can
+        # check against their own statement. See REALISED_PNL_TYPES — the Users
+        # list reaches the same number from the wallet side by summing only the
+        # cash-bearing rows, and the two must agree.
+        net_pnl = sum(
+            (_realised_inr(p, fallback_usd_inr) for p in pos_by_user[uid]),
+            Decimal("0"),
+        ) + written_off_val
+        net_bkg = sum(
+            (abs(to_decimal(t.brokerage)) for t in trades_by_user[uid]),
+            Decimal("0"),
+        )
+        total_pnl = net_pnl - net_bkg
 
         if total_pnl == 0 and net_pnl == 0 and net_bkg == 0 and written_off_val == 0:
             continue

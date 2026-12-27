@@ -50,28 +50,37 @@ class TransactionType(StrEnum):
     SETTLEMENT_WRITEOFF = "SETTLEMENT_WRITEOFF"
 
 
-# The transaction types that together make up a user's realised trading
-# P&L over a window.
+# The transaction types that make up the P&L figure shown everywhere:
+# the Users list, the accounts dashboard, the Excel export and the PDF.
 #
-# A losing close the wallet cannot fully absorb is split across TWO rows:
-# the primary PNL row carries only the part that fit in available_balance,
-# and the shortfall lands in SETTLEMENT_WRITEOFF (protection on — the
-# DEFAULT, see wallet_service.is_settlement_writeoff_on) or
-# SETTLEMENT_OUTSTANDING_BOOKED (protection off). Leave either one out and
-# the window's P&L silently overstates itself by the whole shortfall,
-# because the loss the user really took is only partly on the PNL row.
+# CASH ONLY — the rows that actually moved available_balance. A losing close
+# the wallet cannot absorb is split across TWO rows: the PNL row carries the
+# part that fit, and the shortfall goes to SETTLEMENT_WRITEOFF (protection on,
+# the default) or SETTLEMENT_OUTSTANDING_BOOKED (off). Those two never move a
+# rupee — balance_before equals balance_after — so they are deliberately NOT
+# here, and neither is SETTLEMENT_OUTSTANDING_RECOVERY, which moves cash but
+# settles an old shortfall rather than reporting a trade.
 #
-# Keep this list in ONE place. It was duplicated verbatim in
-# admin/users.py and user_export_service.py, SETTLEMENT_WRITEOFF was never
-# added to either, and the users list disagreed with the accounts
-# dashboard by exactly the week's write-offs.
+# That makes this figure equal the balance movement a client can verify for
+# themselves: closing balance minus funding. When it instead carried the
+# shortfall, a client whose balance had grown Rs 10,29,367.60 was shown
+# Rs 9,44,431.93 and read the report as invented. The shortfall is not hidden
+# — it is reported beside this figure, in its own settlement column and in the
+# trade book's "Settlement — Short Margin" section. The two add up:
+#
+#     P&L  +  settlement  =  balance movement
+#
+# So this figure can exceed what the client truly earned, by whatever they
+# lost and could not pay. That is the intended reading: it answers "what
+# happened to the money", and the settlement column answers "what was never
+# collected".
+#
+# Keep this list in ONE place. It was duplicated verbatim in admin/users.py
+# and user_export_service.py, and the two drifted apart.
 REALISED_PNL_TYPES: tuple[str, ...] = (
     TransactionType.PNL.value,
     TransactionType.CHARGES.value,
     TransactionType.REVERSAL.value,
-    TransactionType.SETTLEMENT_OUTSTANDING_BOOKED.value,
-    TransactionType.SETTLEMENT_OUTSTANDING_RECOVERY.value,
-    TransactionType.SETTLEMENT_WRITEOFF.value,
 )
 
 

@@ -16,7 +16,11 @@ from bson import ObjectId
 
 import app.models.order as order_mod
 from app.services import report_pdf_service
-from app.services.tradebook_builder import settlement_rows
+from app.services.tradebook_builder import (
+    SETTLED_REMARK,
+    mark_settled_rows,
+    settlement_rows,
+)
 
 
 class _User:
@@ -168,13 +172,38 @@ def test_net_realized_is_gross_minus_brokerage(monkeypatch):
     assert _tile(cells, "Net Realized") == round(gross - brok, 2)
 
 
-def test_net_realized_plus_settlement_is_the_balance_movement(monkeypatch):
-    """The sum the client does by hand. If these two tiles do not close the
-    gap against their own statement, the report reads as wrong again."""
+def test_net_realized_is_the_balance_movement_the_client_can_check(monkeypatch):
+    """The sum a client does by hand: closing balance minus what they funded.
+
+    This is the figure reported everywhere now, so it has to be the one that
+    reconciles, or the report reads as invented all over again.
+    """
     cells = _cells(monkeypatch, _payload(_WEEK_CLOSES, _WEEK_SETTLE, 84_935.67))
-    moved = _tile(cells, "Net Realized") + _tile(cells, "Settlement (house paid)")
-    # 11,67,276.00 - 2,22,883.07 + 84,935.67, i.e. the week's balance growth.
-    assert round(moved, 2) == 10_29_328.60
+    # gross 11,67,276.00 + shortfall 84,935.67 = what the wallet was credited
+    assert _tile(cells, "Realized PnL") == 12_52_211.67
+    assert _tile(cells, "Net Realized") == 10_29_328.60
+
+
+def test_actual_pnl_takes_the_uncollected_part_back_out(monkeypatch):
+    """`Net Realized` says what the money did; `Actual PnL` says what the
+    client truly earned. The gap between them is the settlement, exactly."""
+    cells = _cells(monkeypatch, _payload(_WEEK_CLOSES, _WEEK_SETTLE, 84_935.67))
+    net = _tile(cells, "Net Realized")
+    settle = _tile(cells, "Settlement (house paid)")
+    assert _tile(cells, "Actual PnL") == round(net - settle, 2)
+    assert _tile(cells, "Actual PnL") == 9_44_392.93
+
+
+def test_with_no_shortfall_the_two_pnl_figures_agree(monkeypatch):
+    """A clean week must not show two different numbers for the same thing."""
+    cells = _cells(monkeypatch, _payload(_WEEK_CLOSES, [], 0.0))
+    assert _tile(cells, "Actual PnL") == _tile(cells, "Net Realized")
+
+
+def test_holding_margin_is_gone(monkeypatch):
+    """It printed `Used Margin` a second time under a different name."""
+    joined = "\n".join(_cells(monkeypatch, _payload(_WEEK_CLOSES, [], 0.0)))
+    assert "<b>Holding Margin</b>" not in joined
 
 
 def test_a_clean_account_gets_no_settlement_section(monkeypatch):
@@ -187,3 +216,64 @@ def test_every_settled_trade_is_listed_by_script(monkeypatch):
     joined = "\n".join(_cells(monkeypatch, _payload(_WEEK_CLOSES, _WEEK_SETTLE, 81_149.16)))
     for frag in ("BTCUSD", "XAUUSD", "67,789.24", "13,359.92", "Absorbed by house"):
         assert frag in joined, f"{frag!r} missing from the settlement section"
+
+
+# ── the remark on the trade row itself ───────────────────────────────
+def _close_row(time: str, script: str, comment: str = "") -> dict:
+    return {"time": time, "type": "Close", "script": script,
+            "brokerage": 0.0, "total_pnl": -1000.0, "comment": comment}
+
+
+def _settle(at: datetime, script: str) -> dict:
+    return {"time": at.strftime("%Y-%m-%d %H:%M:%S"), "_at": at,
+            "kind": "House paid", "script": script,
+            "ticket_id": "x", "amount": 100.0}
+
+
+def test_every_leg_of_a_short_margin_close_is_remarked():
+    """The 22-Dec close split into three FIFO legs against one settlement."""
+    rows = [_close_row("2026-12-22 10:36:56", "BTCUSD") for _ in range(3)]
+    n = mark_settled_rows(rows, [_settle(datetime(2026, 12, 22, 10, 36, 57), "BTCUSD")])
+    assert n == 3
+    assert all(r["comment"] == SETTLED_REMARK for r in rows)
+
+
+def test_an_unrelated_trade_at_the_same_moment_is_not_remarked():
+    """The time window is wide; the script is what keeps it honest."""
+    rows = [_close_row("2026-12-22 10:36:56", "XAUUSD")]
+    assert mark_settled_rows(rows, [_settle(datetime(2026, 12, 22, 10, 36, 57), "BTCUSD")]) == 0
+    assert rows[0]["comment"] == ""
+
+
+def test_the_same_script_hours_later_is_not_remarked():
+    rows = [_close_row("2026-12-22 14:36:56", "BTCUSD")]
+    assert mark_settled_rows(rows, [_settle(datetime(2026, 12, 22, 10, 36, 57), "BTCUSD")]) == 0
+
+
+def test_an_existing_remark_is_not_overwritten():
+    """`Weekly settlement` is a different thing and must survive."""
+    rows = [_close_row("2026-12-22 10:36:56", "BTCUSD", "Weekly settlement")]
+    mark_settled_rows(rows, [_settle(datetime(2026, 12, 22, 10, 36, 57), "BTCUSD")])
+    assert rows[0]["comment"] == "Weekly settlement"
+
+
+def test_money_rows_are_left_alone():
+    rows = [{"time": "2026-12-22 10:36:56", "type": "Money", "script": "",
+             "brokerage": 0.0, "total_pnl": 0, "comment": ""}]
+    assert mark_settled_rows(rows, [_settle(datetime(2026, 12, 22, 10, 36, 57), "")]) == 0
+
+
+def test_nothing_to_match_is_a_cheap_no_op():
+    rows = [_close_row("2026-12-22 10:36:56", "BTCUSD")]
+    assert mark_settled_rows(rows, []) == 0
+    assert rows[0]["comment"] == ""
+
+
+def test_the_remark_reaches_the_printed_statement(monkeypatch):
+    """A Remark column exists and carries the row's comment through."""
+    closed = [{"time": "2026-12-22 10:36:56", "type": "Close", "script": "BTCUSD",
+               "brokerage": 455.29, "total_pnl": -27_341.00,
+               "comment": SETTLED_REMARK}]
+    joined = "\n".join(_cells(monkeypatch, _payload(closed, _WEEK_SETTLE, 84_935.67)))
+    assert "Remark" in joined
+    assert SETTLED_REMARK in joined

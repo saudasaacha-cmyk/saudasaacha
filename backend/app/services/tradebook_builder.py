@@ -174,9 +174,58 @@ async def settlement_rows(txs: list[Any]) -> tuple[list[dict[str, Any]], float]:
             absorbed -= amt
         out.append({
             "time": _fmt_dt(t.created_at),
+            "_at": t.created_at,   # raw, for `mark_settled_rows`
             "kind": _SETTLEMENT_LABEL.get(kind, kind),
             "script": symbols.get(str(t.reference_id), ""),
             "ticket_id": str(t.reference_id)[-8:] if t.reference_id else "",
             "amount": amt,
         })
     return out, round(absorbed, 2)
+
+
+SETTLED_REMARK = "Settled — short margin"
+
+
+def mark_settled_rows(
+    closed_rows: list[dict[str, Any]],
+    settlements: list[dict[str, Any]],
+    window_sec: int = 5,
+) -> int:
+    """Stamp `SETTLED_REMARK` on every closed row the wallet could not fully pay.
+
+    Matched on (script, close time) rather than id, deliberately. The
+    settlement row references the ORDER; a closed row references its FIFO
+    trade leg; and the two ids are minted microseconds apart so they differ in
+    the last character (`…54c2` vs `…54c3`). A single close also splits into
+    one row per FIFO leg — the 22-Dec BTCUSD close is three rows against one
+    settlement — so there is no one-to-one id to join on anyway. Every leg of
+    that close is short-margin, so every leg gets the remark.
+
+    `window_sec` absorbs the gap between the fill and the ledger write (0.16 s
+    on the 22-Dec close); it is not a fuzzy match on unrelated trades, because
+    the script has to agree too.
+
+    Returns how many rows were marked, so a caller can log it.
+    """
+    stamps: list[tuple[str, datetime]] = []
+    for s in settlements:
+        at = s.get("_at")
+        if at is not None and s.get("script"):
+            stamps.append((s["script"], _naive(at)))
+    if not stamps:
+        return 0
+
+    marked = 0
+    for row in closed_rows:
+        if row.get("type") != "Close" or row.get("comment"):
+            continue  # money rows, and rows already carrying a remark
+        try:
+            at = datetime.strptime(row.get("time", ""), "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+        script = row.get("script")
+        if any(sc == script and abs((at - st).total_seconds()) <= window_sec
+               for sc, st in stamps):
+            row["comment"] = SETTLED_REMARK
+            marked += 1
+    return marked
