@@ -136,9 +136,20 @@ async def settlement_rows(txs: list[Any]) -> tuple[list[dict[str, Any]], float]:
     Order lookup, because `narration` carries the symbol only as prose and
     parsing it back out would break the first time the wording changes.
 
-    The returned total is what the house ABSORBED (write-offs net of anything
-    later recovered); dues carried against the client are listed in the rows
-    but excluded, since the house is not out of pocket for those.
+    The returned total is what the house ABSORBED. Dues carried against the
+    client are listed in the rows but excluded, since the house is not out of
+    pocket for those. Recoveries are netted off only when they reverse a
+    close-ordering phantom (`reference_type=CLOSE`) — one booked while a
+    sibling position still held the covering margin, which the house never
+    really ate. A MANUAL recovery is money collected back afterwards and is
+    NOT netted off: the house did absorb it at the time, and netting it would
+    silently cut the shortfall out of whichever period the recovery landed in,
+    breaking the one identity every surface now relies on —
+
+        P&L  +  settlement  =  balance movement
+
+    This mirrors `accounts_dashboard_service._written_off_in_window`, which
+    draws the same distinction; the two must agree.
     """
     from app.models.order import Order
 
@@ -170,7 +181,10 @@ async def settlement_rows(txs: list[Any]) -> tuple[list[dict[str, Any]], float]:
         amt = abs(float(str(t.amount)))
         if kind == "SETTLEMENT_WRITEOFF":
             absorbed += amt
-        elif kind == "SETTLEMENT_OUTSTANDING_RECOVERY":
+        elif (
+            kind == "SETTLEMENT_OUTSTANDING_RECOVERY"
+            and getattr(t, "reference_type", None) == "CLOSE"
+        ):
             absorbed -= amt
         out.append({
             "time": _fmt_dt(t.created_at),
@@ -180,7 +194,9 @@ async def settlement_rows(txs: list[Any]) -> tuple[list[dict[str, Any]], float]:
             "ticket_id": str(t.reference_id)[-8:] if t.reference_id else "",
             "amount": amt,
         })
-    return out, round(absorbed, 2)
+    # A phantom netted in this window whose booking fell in an earlier one
+    # would otherwise print a negative "house paid" on a client's PDF.
+    return out, round(max(absorbed, 0.0), 2)
 
 
 SETTLED_REMARK = "Settled — short margin"

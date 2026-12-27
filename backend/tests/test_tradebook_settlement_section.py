@@ -33,11 +33,11 @@ class _User:
 class _Tx:
     """A wallet transaction with no ORDER reference, so no database is touched."""
 
-    def __init__(self, kind, amount, when=None, ref=None):
+    def __init__(self, kind, amount, when=None, ref=None, ref_type="POSITION"):
         self.transaction_type = kind
         self.amount = amount
         self.created_at = when or datetime(2026, 12, 22, 16, 6, tzinfo=UTC)
-        self.reference_type = "POSITION"
+        self.reference_type = ref_type
         self.reference_id = ref
 
 
@@ -104,12 +104,45 @@ async def test_writeoffs_are_summed_and_dues_are_listed_but_not_charged_to_the_h
 
 
 @pytest.mark.asyncio
-async def test_a_recovery_gives_the_house_its_money_back():
-    _, absorbed = await settlement_rows([
+async def test_a_phantom_the_house_never_ate_is_netted_off():
+    """A close-ordering phantom is booked while a sibling still holds the
+    covering margin, then reversed the moment that margin frees. The house
+    was never out of pocket, so it must not be reported as absorbed."""
+    rows, absorbed = await settlement_rows([
         _Tx("SETTLEMENT_WRITEOFF", "-10000.00"),
-        _Tx("SETTLEMENT_OUTSTANDING_RECOVERY", "4000.00"),
+        _Tx("SETTLEMENT_OUTSTANDING_RECOVERY", "4000.00", ref_type="CLOSE"),
     ])
     assert absorbed == 6_000.00
+    # Netted or not, the client still sees both lines.
+    assert [r["kind"] for r in rows] == ["House paid", "Recovered"]
+
+
+@pytest.mark.asyncio
+async def test_money_collected_back_later_does_not_erase_the_shortfall():
+    """The bug this pins cost a real client's report its reconciliation.
+
+    A MANUAL recovery is money collected back afterwards; the house DID
+    absorb it at the time. Netting it off cut the shortfall out of whichever
+    period the recovery happened to land in, so `Settlement (house paid)`
+    printed 0.00 beside four write-off rows and `Net Realized` stopped
+    matching the balance movement the client checks it against.
+    """
+    rows, absorbed = await settlement_rows([
+        _Tx("SETTLEMENT_WRITEOFF", "-84935.67"),
+        _Tx("SETTLEMENT_OUTSTANDING_RECOVERY", "84935.67", ref_type="MANUAL"),
+    ])
+    assert absorbed == 84_935.67
+    assert [r["kind"] for r in rows] == ["House paid", "Recovered"]
+
+
+@pytest.mark.asyncio
+async def test_a_phantom_booked_before_the_window_cannot_go_negative():
+    """Its write-off sits in an earlier period, only the reversal is here.
+    A negative "house paid" on a client's statement is nonsense."""
+    _, absorbed = await settlement_rows([
+        _Tx("SETTLEMENT_OUTSTANDING_RECOVERY", "4000.00", ref_type="CLOSE"),
+    ])
+    assert absorbed == 0.0
 
 
 @pytest.mark.asyncio
