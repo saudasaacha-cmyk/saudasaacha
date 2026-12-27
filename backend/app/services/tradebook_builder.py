@@ -18,6 +18,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from bson import ObjectId
+from bson.errors import InvalidId
+
 
 def _fmt_dt(dt: datetime | None) -> str:
     # Identical to the format both reports.py files already use, so nothing
@@ -144,8 +147,17 @@ async def settlement_rows(txs: list[Any]) -> tuple[list[dict[str, Any]], float]:
     if not rows:
         return [], 0.0
 
-    order_ids = [t.reference_id for t in rows
-                 if getattr(t, "reference_type", None) == "ORDER" and t.reference_id]
+    # `reference_id` is a str on the transaction but Order._id is an ObjectId,
+    # so the lookup has to convert or it silently matches nothing and every
+    # script column renders blank.
+    order_ids = []
+    for t in rows:
+        if getattr(t, "reference_type", None) != "ORDER" or not t.reference_id:
+            continue
+        try:
+            order_ids.append(ObjectId(str(t.reference_id)))
+        except (InvalidId, TypeError):
+            continue
     symbols: dict[str, str] = {}
     if order_ids:
         for o in await Order.find({"_id": {"$in": order_ids}}).to_list():

@@ -12,7 +12,9 @@ import re
 from datetime import UTC, datetime
 
 import pytest
+from bson import ObjectId
 
+import app.models.order as order_mod
 from app.services import report_pdf_service
 from app.services.tradebook_builder import settlement_rows
 
@@ -104,6 +106,41 @@ async def test_a_recovery_gives_the_house_its_money_back():
         _Tx("SETTLEMENT_OUTSTANDING_RECOVERY", "4000.00"),
     ])
     assert absorbed == 6_000.00
+
+
+@pytest.mark.asyncio
+async def test_the_script_lookup_queries_by_objectid_not_string(monkeypatch):
+    """`reference_id` is a str; `Order._id` is an ObjectId.
+
+    Passing the raw string matches nothing and every Script cell renders
+    blank, with no error anywhere to say so.
+    """
+    oid = ObjectId()
+    captured = {}
+
+    class _Res:
+        async def to_list(self):
+            return []
+
+    monkeypatch.setattr(order_mod.Order, "find",
+                        classmethod(lambda cls, q: captured.update(q) or _Res()))
+
+    tx = _Tx("SETTLEMENT_WRITEOFF", "-100.00", ref=str(oid))
+    tx.reference_type = "ORDER"
+    await settlement_rows([tx])
+
+    sent = captured["_id"]["$in"]
+    assert sent == [oid], f"queried with {type(sent[0]).__name__}, not ObjectId"
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_reference_is_skipped_not_fatal(monkeypatch):
+    """A legacy row whose reference is not an id must not break the download."""
+    tx = _Tx("SETTLEMENT_WRITEOFF", "-100.00", ref="MANUAL-MIGRATION")
+    tx.reference_type = "ORDER"
+    rows, absorbed = await settlement_rows([tx])
+    assert absorbed == 100.00
+    assert rows[0]["script"] == ""
 
 
 @pytest.mark.asyncio
