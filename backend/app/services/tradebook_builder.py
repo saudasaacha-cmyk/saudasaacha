@@ -15,11 +15,14 @@ the FIFO events makes every row identical to what the user sees in the app.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
+from beanie import PydanticObjectId
 from bson import ObjectId
 from bson.errors import InvalidId
+
+from app.models.transaction import WalletTransaction
 
 
 def _fmt_dt(dt: datetime | None) -> str:
@@ -34,6 +37,36 @@ def _naive(dt: datetime | None) -> datetime | None:
     """Strip tz so a tz-aware query bound and a tz-naive stored close time
     compare cleanly (everything here is UTC)."""
     return dt.replace(tzinfo=None) if (dt is not None and dt.tzinfo is not None) else dt
+
+
+def _parse_iso(v: Any) -> datetime | None:
+    """`closed_at` is an ISO string on an API row and a datetime on an event."""
+    if isinstance(v, datetime):
+        return v
+    try:
+        return datetime.fromisoformat(str(v))
+    except (TypeError, ValueError):
+        return None
+
+
+def _settled_stamps(settlements: list[dict[str, Any]]) -> list[tuple[str, datetime]]:
+    return [
+        (s["script"], _naive(s["_at"]))
+        for s in settlements
+        if s.get("_at") is not None and s.get("script")
+    ]
+
+
+def _is_settled(
+    script: Any,
+    at: datetime,
+    stamps: list[tuple[str, datetime]],
+    window_sec: int,
+) -> bool:
+    return any(
+        sc == script and abs((at - st).total_seconds()) <= window_sec
+        for sc, st in stamps
+    )
 
 
 async def fifo_closed_rows(
@@ -223,11 +256,7 @@ def mark_settled_rows(
 
     Returns how many rows were marked, so a caller can log it.
     """
-    stamps: list[tuple[str, datetime]] = []
-    for s in settlements:
-        at = s.get("_at")
-        if at is not None and s.get("script"):
-            stamps.append((s["script"], _naive(at)))
+    stamps = _settled_stamps(settlements)
     if not stamps:
         return 0
 
@@ -239,9 +268,52 @@ def mark_settled_rows(
             at = datetime.strptime(row.get("time", ""), "%Y-%m-%d %H:%M:%S")
         except ValueError:
             continue
-        script = row.get("script")
-        if any(sc == script and abs((at - st).total_seconds()) <= window_sec
-               for sc, st in stamps):
+        if _is_settled(row.get("script"), at, stamps, window_sec):
             row["comment"] = SETTLED_REMARK
+            marked += 1
+    return marked
+
+
+async def mark_settled_blotter(
+    user_id: Any,
+    rows: list[dict[str, Any]],
+    window_sec: int = 5,
+) -> int:
+    """Stamp `settled` on FIFO closed-blotter rows the wallet could not pay.
+
+    The web Closed tab, not the PDF. Both the user's blotter and the admin's
+    read the same rows from `_format_closed_fifo_rows` / the user mapping, so
+    one call in each route puts the same mark in front of the client and the
+    desk arguing with them.
+
+    Matched exactly as `mark_settled_rows` does, and for the same reasons —
+    see its docstring. Only the row shape differs: `symbol` and an ISO
+    `closed_at` here, against `script` and a formatted `time` there.
+
+    One query, bounded to the page's own span, so paging a long history does
+    not drag the whole ledger along.
+    """
+    times = [_naive(_parse_iso(r.get("closed_at"))) for r in rows]
+    times = [t for t in times if t is not None]
+    if not times:
+        return 0
+    pad = timedelta(seconds=window_sec)
+    txs = await WalletTransaction.find({
+        "user_id": PydanticObjectId(str(user_id)),
+        "transaction_type": {"$in": list(SETTLEMENT_TYPES)},
+        "created_at": {"$gte": min(times) - pad, "$lte": max(times) + pad},
+    }).to_list()
+    settlements, _absorbed = await settlement_rows(txs)
+    stamps = _settled_stamps(settlements)
+    if not stamps:
+        return 0
+
+    marked = 0
+    for row in rows:
+        at = _naive(_parse_iso(row.get("closed_at")))
+        if at is None:
+            continue
+        if _is_settled(row.get("symbol"), at, stamps, window_sec):
+            row["settled"] = True
             marked += 1
     return marked

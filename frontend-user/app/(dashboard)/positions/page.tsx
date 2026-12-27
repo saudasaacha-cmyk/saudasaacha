@@ -239,6 +239,20 @@ function holdingMarginFor(row: any): number {
   return Number(row?.margin_used ?? row?.margin ?? row?.used_margin ?? 0);
 }
 
+// Stamped on a close whose loss ran past the wallet. The client asking why
+// their balance stopped dead at zero is looking at THIS row, so the answer
+// sits on it rather than only in the statement PDF.
+function SettledChip() {
+  return (
+    <span
+      className="inline-flex items-center rounded px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ring-1 ring-inset bg-amber-500/10 text-amber-400 ring-amber-500/30"
+      title="Loss exceeded the available balance — the shortfall was settled. The wallet never goes negative."
+    >
+      Settled
+    </span>
+  );
+}
+
 function CloseReasonChip({ reason }: { reason?: string | null }) {
   if (!reason)
     return <span className="text-muted-foreground/60 text-xs">—</span>;
@@ -1172,7 +1186,12 @@ export default function PositionsPage() {
       // they were away — not by a forgotten manual close.
       key: "close_reason",
       header: "Closed By",
-      render: (r) => <CloseReasonChip reason={r.close_reason} />,
+      render: (r) => (
+        <div className="flex items-center gap-1.5">
+          <CloseReasonChip reason={r.close_reason} />
+          {r.settled ? <SettledChip /> : null}
+        </div>
+      ),
     },
   ];
 
@@ -2214,9 +2233,12 @@ function ClosedMobileCard({ row: r }: { row: any }) {
       {/* Closed-reason chip when present (SL/TP/stop-out flag). Kept in a
           separate line so the main card stays clean for the common
           "USER" close. */}
-      {r.close_reason && r.close_reason !== "USER" && (
-        <div className="mt-1.5">
-          <CloseReasonChip reason={r.close_reason} />
+      {((r.close_reason && r.close_reason !== "USER") || r.settled) && (
+        <div className="mt-1.5 flex items-center gap-1.5">
+          {r.close_reason && r.close_reason !== "USER" && (
+            <CloseReasonChip reason={r.close_reason} />
+          )}
+          {r.settled ? <SettledChip /> : null}
         </div>
       )}
     </li>

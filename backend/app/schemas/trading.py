@@ -167,6 +167,10 @@ class PositionOut(BaseModel):
     # tab so users see "Closed by SL" for bracket auto-fires that
     # happened while they were away from the app.
     close_reason: str | None = None
+    # True when the wallet could not pay this close's loss in full and the
+    # shortfall was settled. The client asking why a loss ran past their
+    # balance is looking at THIS row, so it is marked where they look.
+    settled: bool = False
     instrument_token: str | None = None
     # Sum of brokerage across every trade that's part of this open
     # position. Without this declaration FastAPI's response_model filter

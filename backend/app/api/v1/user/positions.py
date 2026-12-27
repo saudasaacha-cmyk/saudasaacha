@@ -23,6 +23,7 @@ from app.services import (
     order_service,
     order_validator,
     position_service,
+    tradebook_builder,
 )
 from app.utils.decimal_utils import to_decimal
 
@@ -597,6 +598,7 @@ async def closed_positions(
             "close_reason": ev.get("close_reason", "USER"),
         })
 
+    await tradebook_builder.mark_settled_blotter(user.id, out)
     return APIResponse(data=out, total=total)
 
 

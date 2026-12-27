@@ -51,6 +51,20 @@ function parseDate(v: string | Date | null | undefined): Date | null {
 
 // Color + label for the close_reason chip. Legal tags come from
 // Position.close_reason in sachchasauda_ind/backend/app/models/position.py.
+// Stamped on a close whose loss ran past the wallet. The client asking why
+// their balance stopped dead at zero is looking at THIS row, so the answer
+// sits on it rather than only in the statement PDF.
+function SettledChip() {
+  return (
+    <span
+      className="inline-flex items-center rounded px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ring-1 ring-inset bg-amber-500/10 text-amber-400 ring-amber-500/30"
+      title="Loss exceeded the available balance — the shortfall was settled. The wallet never goes negative."
+    >
+      Settled
+    </span>
+  );
+}
+
 const CLOSE_REASON_META: Record<
   string,
   { label: string; cls: string }
@@ -1091,7 +1105,10 @@ function AdminPositionsInner() {
       header: "Closed By",
       render: (r: any) =>
         r.status === "CLOSED" ? (
-          <CloseReasonChip reason={r.close_reason} />
+          <div className="flex items-center gap-1.5">
+            <CloseReasonChip reason={r.close_reason} />
+            {r.settled ? <SettledChip /> : null}
+          </div>
         ) : (
           <span className="text-muted-foreground/40">—</span>
         ),

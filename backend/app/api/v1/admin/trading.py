@@ -33,7 +33,12 @@ from app.models.position import Position, PositionStatus
 from app.models.trade import Trade
 from app.models.user import User, UserRole
 from app.schemas.common import APIResponse
-from app.services import market_data_service, order_service, position_service
+from app.services import (
+    market_data_service,
+    order_service,
+    position_service,
+    tradebook_builder,
+)
 from app.services.audit_service import log_event
 
 
@@ -637,9 +642,13 @@ async def list_closed_positions_fifo(
     fifo_events, total = await position_service.list_closed_trade_events_fifo(
         user_id, skip=skip, limit=page_size
     )
+    rows = _format_closed_fifo_rows(fifo_events, user_id)
+    # Same mark the client sees on their own Closed tab, so the desk is not
+    # arguing about a loss the client can see was settled and they cannot.
+    await tradebook_builder.mark_settled_blotter(user_id, rows)
     return APIResponse(
         data={
-            "rows": _format_closed_fifo_rows(fifo_events, user_id),
+            "rows": rows,
             "total": total,
             "page": page,
             "page_size": page_size,

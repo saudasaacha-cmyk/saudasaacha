@@ -15,9 +15,11 @@ import pytest
 from bson import ObjectId
 
 import app.models.order as order_mod
+import app.models.transaction as tx_mod
 from app.services import report_pdf_service
 from app.services.tradebook_builder import (
     SETTLED_REMARK,
+    mark_settled_blotter,
     mark_settled_rows,
     settlement_rows,
 )
@@ -310,3 +312,106 @@ def test_the_remark_reaches_the_printed_statement(monkeypatch):
     joined = "\n".join(_cells(monkeypatch, _payload(closed, _WEEK_SETTLE, 84_935.67)))
     assert "Remark" in joined
     assert SETTLED_REMARK in joined
+
+
+# ── the web Closed tab (user + admin read the same rows) ─────────────
+def _blotter(monkeypatch, txs, symbol="BTCUSD"):
+    """Wire both lookups `mark_settled_blotter` makes, and capture its query."""
+    captured: dict = {}
+
+    class _Res:
+        def __init__(self, items):
+            self._items = items
+
+        async def to_list(self):
+            return self._items
+
+    class _Order:
+        def __init__(self, oid):
+            self.id = oid
+            self.instrument = type("I", (), {"symbol": symbol})()
+
+    monkeypatch.setattr(
+        tx_mod.WalletTransaction, "find",
+        classmethod(lambda cls, q: captured.update(q) or _Res(txs)),
+    )
+    monkeypatch.setattr(
+        order_mod.Order, "find",
+        classmethod(lambda cls, q: _Res([_Order(o) for o in q["_id"]["$in"]])),
+    )
+    return captured
+
+
+def _leg(symbol, when, rid="x"):
+    return {"id": rid, "symbol": symbol, "closed_at": when.isoformat(),
+            "status": "CLOSED", "realized_pnl": "-27341.00"}
+
+
+@pytest.mark.asyncio
+async def test_every_leg_shows_settled_on_the_closed_tab(monkeypatch):
+    """The 22-Dec close: one order, three FIFO legs, one settlement row.
+
+    This is the surface the client and the desk actually open — the PDF
+    carried the remark first and the tab did not, which is the worst split,
+    because the argument happens on the screen.
+    """
+    close = datetime(2026, 12, 22, 10, 36, 56, tzinfo=UTC)
+    ledger = close.replace(second=57)
+    _blotter(monkeypatch, [
+        _Tx("SETTLEMENT_WRITEOFF", "-67789.24", when=ledger,
+            ref=str(ObjectId()), ref_type="ORDER"),
+    ])
+    rows = [_leg("BTCUSD", close, f"leg{i}") for i in range(3)]
+
+    marked = await mark_settled_blotter(str(ObjectId()), rows)
+
+    assert marked == 3
+    assert all(r["settled"] for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_another_script_closing_in_the_same_second_is_untouched(monkeypatch):
+    close = datetime(2026, 12, 22, 10, 36, 56, tzinfo=UTC)
+    _blotter(monkeypatch, [
+        _Tx("SETTLEMENT_WRITEOFF", "-67789.24", when=close.replace(second=57),
+            ref=str(ObjectId()), ref_type="ORDER"),
+    ], symbol="BTCUSD")
+    rows = [_leg("BTCUSD", close), _leg("NIFTY", close, "other")]
+
+    await mark_settled_blotter(str(ObjectId()), rows)
+
+    assert rows[0]["settled"] is True
+    assert "settled" not in rows[1]
+
+
+@pytest.mark.asyncio
+async def test_a_clean_page_is_not_marked(monkeypatch):
+    close = datetime(2026, 12, 22, 10, 36, 56, tzinfo=UTC)
+    _blotter(monkeypatch, [])
+    rows = [_leg("BTCUSD", close)]
+    assert await mark_settled_blotter(str(ObjectId()), rows) == 0
+    assert "settled" not in rows[0]
+
+
+@pytest.mark.asyncio
+async def test_the_query_is_bounded_to_the_page_not_the_whole_ledger(monkeypatch):
+    """Paging a long history must not drag every settlement row along."""
+    first = datetime(2026, 12, 21, 11, 1, 26, tzinfo=UTC)
+    last = datetime(2026, 12, 22, 10, 36, 56, tzinfo=UTC)
+    captured = _blotter(monkeypatch, [])
+
+    await mark_settled_blotter(str(ObjectId()), [_leg("BTCUSD", first), _leg("BTCUSD", last)])
+
+    span = captured["created_at"]
+    assert span["$gte"] < first.replace(tzinfo=None)
+    assert span["$lte"] > last.replace(tzinfo=None)
+    assert (span["$lte"] - span["$gte"]).days == 0, "widened past the page"
+
+
+@pytest.mark.asyncio
+async def test_an_empty_page_costs_no_query(monkeypatch):
+    def _boom(cls, q):
+        raise AssertionError("queried the ledger for an empty page")
+
+    monkeypatch.setattr(tx_mod.WalletTransaction, "find", classmethod(_boom))
+    assert await mark_settled_blotter(str(ObjectId()), []) == 0
