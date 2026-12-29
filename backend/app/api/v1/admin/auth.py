@@ -137,6 +137,7 @@ async def admin_login(payload: AdminLoginRequest, request: Request):
         data=AdminTokenPair(
             access_token=pair.access_token,
             refresh_token=pair.refresh_token,
+            admin_api_key=settings.ADMIN_API_KEY.get_secret_value() or None,
             expires_in=pair.expires_in,
             admin=AdminUserOut(
                 id=pair.user.id,
@@ -203,6 +204,7 @@ async def employee_login(payload: AdminLoginRequest, request: Request):
         data=AdminTokenPair(
             access_token=pair.access_token,
             refresh_token=pair.refresh_token,
+            admin_api_key=settings.ADMIN_API_KEY.get_secret_value() or None,
             expires_in=pair.expires_in,
             admin=AdminUserOut(
                 id=pair.user.id,
@@ -238,6 +240,7 @@ async def admin_refresh(payload: RefreshRequest):
         data=AdminTokenPair(
             access_token=pair.access_token,
             refresh_token=pair.refresh_token,
+            admin_api_key=settings.ADMIN_API_KEY.get_secret_value() or None,
             expires_in=pair.expires_in,
             admin=AdminUserOut(
                 id=pair.user.id,

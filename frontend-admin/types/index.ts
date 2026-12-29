@@ -125,6 +125,8 @@ export interface AdminTokenPair {
   token_type: "bearer";
   expires_in: number;
   admin: AdminUser;
+  /** Issued here instead of baked into the bundle — see `adminApiKey()`. */
+  admin_api_key?: string | null;
 }
 
 export interface ApiResponse<T> {

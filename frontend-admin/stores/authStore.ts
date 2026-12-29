@@ -59,7 +59,7 @@ export const useAdminAuthStore = create<AdminAuthState>()(
             // ignore — best-effort cleanup
           }
         }
-        setTokens(pair.access_token, pair.refresh_token);
+        setTokens(pair.access_token, pair.refresh_token, pair.admin_api_key);
         // Remember which portal this browser belongs to so a sign-out or
         // an expired session sends them back to the form their
         // credentials actually work on.

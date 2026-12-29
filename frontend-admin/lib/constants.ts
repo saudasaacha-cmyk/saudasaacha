@@ -12,10 +12,44 @@ function _deriveWsFromApi(api: string): string {
   return "ws://localhost:8000";
 }
 export const WS_URL = process.env.NEXT_PUBLIC_WS_URL ?? _deriveWsFromApi(API_URL);
-export const ADMIN_API_KEY = process.env.NEXT_PUBLIC_ADMIN_KEY ?? "";
+/**
+ * The admin API key — the header that feeds the first of the backend's three
+ * admin gates.
+ *
+ * It used to be `NEXT_PUBLIC_ADMIN_KEY`, which Next inlines into a JS chunk
+ * that anyone could download WITHOUT logging in, so the gate was public
+ * knowledge and stopped nobody. The backend now hands the key out in the
+ * login / refresh response — both of which are keyless by design, so this
+ * bootstraps cleanly — and we keep it beside the tokens it travels with.
+ *
+ * This is a wall against a LEAKED ACCESS TOKEN, which is the common case.
+ * It is NOT a wall against a compromised browser: anything that can read the
+ * token can read this too. 2FA and the IP allow-list are the controls for
+ * that, and neither is on yet.
+ *
+ * The env var is still read as a fallback so the old behaviour can be
+ * restored by putting it back in `.env.local` and rebuilding.
+ */
+export function adminApiKey(): string {
+  if (typeof window === "undefined") return process.env.NEXT_PUBLIC_ADMIN_KEY ?? "";
+  return (
+    window.localStorage.getItem(STORAGE_KEYS.adminApiKey) ||
+    process.env.NEXT_PUBLIC_ADMIN_KEY ||
+    ""
+  );
+}
+export function setAdminApiKey(key: string | null | undefined) {
+  if (typeof window === "undefined" || !key) return;
+  window.localStorage.setItem(STORAGE_KEYS.adminApiKey, key);
+}
+export function clearAdminApiKey() {
+  if (typeof window === "undefined") return;
+  window.localStorage.removeItem(STORAGE_KEYS.adminApiKey);
+}
 
 export const STORAGE_KEYS = {
   accessToken: "nb.admin.accessToken",
+  adminApiKey: "nb.admin.apiKey",
   refreshToken: "nb.admin.refreshToken",
   user: "nb.admin.user",
   // Which of the two sign-in screens this browser last used — see

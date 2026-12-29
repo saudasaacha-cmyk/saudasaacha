@@ -24,6 +24,16 @@ class AdminTokenPair(BaseModel):
     token_type: str = "bearer"
     expires_in: int
     admin: "AdminUserOut"
+    # Handed out here instead of baked into the admin bundle. As
+    # NEXT_PUBLIC_ADMIN_KEY it was inlined into a JS chunk that anyone could
+    # download without logging in, so the header it feeds — the first of
+    # get_current_admin's three gates — was public knowledge and stopped
+    # nobody. Issued on login/refresh, it is at least behind the password,
+    # which makes it a real second factor against a LEAKED ACCESS TOKEN
+    # (the common case) even though it cannot help against a fully
+    # compromised browser. Both of those endpoints are keyless by design,
+    # so this bootstraps without a chicken-and-egg.
+    admin_api_key: str | None = None
 
 
 class AdminUserOut(BaseModel):

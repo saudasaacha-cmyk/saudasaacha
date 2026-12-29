@@ -6,7 +6,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { useAdminAuthStore } from "@/stores/authStore";
 import { ensureFreshAccessToken, isExpiringSoon } from "@/lib/api";
-import { ADMIN_API_KEY, STORAGE_KEYS, WS_URL } from "@/lib/constants";
+import { adminApiKey, STORAGE_KEYS, WS_URL } from "@/lib/constants";
 import {
   ensureNotificationPermission,
   playNotifyPing,
@@ -56,7 +56,7 @@ export function AdminWsBridge() {
 
   useEffect(() => {
     if (!admin) return;
-    if (!ADMIN_API_KEY) return;
+    if (!adminApiKey()) return;
     // Ask the OS for notification permission once per admin session. The
     // prompt only shows the first time; subsequent mounts no-op. Without
     // this, `new Notification(...)` calls below would silently fall back
@@ -111,7 +111,7 @@ export function AdminWsBridge() {
       const url =
         `${WS_URL.replace(/\/$/, "")}/ws/admin` +
         `?token=${encodeURIComponent(access)}` +
-        `&key=${encodeURIComponent(ADMIN_API_KEY)}`;
+        `&key=${encodeURIComponent(adminApiKey())}`;
       ws = new WebSocket(url);
 
       // 25 s heartbeat. Many corporate / mobile proxies kill idle WS

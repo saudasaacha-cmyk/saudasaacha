@@ -1,7 +1,7 @@
 "use client";
 
 import axios, { AxiosError, AxiosRequestConfig, InternalAxiosRequestConfig } from "axios";
-import { ADMIN_API_KEY, API_URL, STORAGE_KEYS } from "./constants";
+import { adminApiKey, API_URL, clearAdminApiKey, setAdminApiKey, STORAGE_KEYS } from "./constants";
 import { isSignInPath, signInPath } from "./signin-path";
 import type { AdminTokenPair, ApiResponse } from "@/types";
 
@@ -22,15 +22,18 @@ function getAccessToken() {
 function getRefreshToken() {
   return typeof window !== "undefined" ? window.localStorage.getItem(STORAGE_KEYS.refreshToken) : null;
 }
-export function setTokens(access: string, refresh: string) {
+export function setTokens(access: string, refresh: string, apiKey?: string | null) {
   window.localStorage.setItem(STORAGE_KEYS.accessToken, access);
   window.localStorage.setItem(STORAGE_KEYS.refreshToken, refresh);
+  // Login and refresh are the only places the key is ever handed out.
+  setAdminApiKey(apiKey);
 }
 export function clearTokens() {
   if (typeof window === "undefined") return;
   window.localStorage.removeItem(STORAGE_KEYS.accessToken);
   window.localStorage.removeItem(STORAGE_KEYS.refreshToken);
   window.localStorage.removeItem(STORAGE_KEYS.user);
+  clearAdminApiKey();
 }
 
 // ── JWT exp decoder — read-only, no signature check. Used solely to
@@ -90,7 +93,8 @@ async function callRefreshEndpoint(): Promise<
   if (!refresh) return { kind: "auth_failed" };
   try {
     const headers: Record<string, string> = {};
-    if (ADMIN_API_KEY) headers["X-Admin-Api-Key"] = ADMIN_API_KEY;
+    const k = adminApiKey();
+    if (k) headers["X-Admin-Api-Key"] = k;
     const r = await axios.post<ApiResponse<AdminTokenPair>>(
       `${API_URL}/api/v1/admin/auth/refresh`,
       { refresh_token: refresh },
@@ -98,7 +102,7 @@ async function callRefreshEndpoint(): Promise<
     );
     const pair = r.data.data;
     if (!pair) return { kind: "transient" };
-    setTokens(pair.access_token, pair.refresh_token);
+    setTokens(pair.access_token, pair.refresh_token, pair.admin_api_key);
     return { kind: "ok", access: pair.access_token };
   } catch (err) {
     const ax = err as AxiosError;
@@ -135,7 +139,13 @@ export async function ensureFreshAccessToken(): Promise<string | null> {
 
 api.interceptors.request.use(async (config: InternalAxiosRequestConfig) => {
   if (!config.headers) return config;
-  if (ADMIN_API_KEY) config.headers["X-Admin-Api-Key"] = ADMIN_API_KEY;
+  // Upgrade path: a browser still holding tokens from the build that read
+  // the key from the bundle has none stored. Refresh hands one out, and it
+  // needs no key itself, so one round-trip repairs the session instead of
+  // bouncing the admin to the login screen.
+  if (!adminApiKey() && getRefreshToken()) await ensureFreshAccessToken();
+  const apiKey = adminApiKey();
+  if (apiKey) config.headers["X-Admin-Api-Key"] = apiKey;
   let tok = getAccessToken();
   // Proactive rotation — catches the access token before it expires
   // so the rest of the dashboard never sees a 401 cascade.
