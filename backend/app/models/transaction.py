@@ -190,7 +190,19 @@ class DepositRequest(TimestampMixin):
         indexes = [
             IndexModel([("status", ASCENDING), ("created_at", DESCENDING)]),
             IndexModel([("user_id", ASCENDING), ("created_at", DESCENDING)]),
-            IndexModel([("utr_number", ASCENDING)], sparse=True),
+            # One payment reference, one credit. PARTIAL, not sparse: every
+            # row carries these as an explicit null, and a sparse index skips
+            # only a MISSING field — an explicit null IS indexed, so
+            # unique+sparse would reject the second row ever written.
+            # {$type: "string"} indexes only rows that carry a real reference.
+            IndexModel(
+                [("utr_number", ASCENDING)], unique=True,
+                partialFilterExpression={"utr_number": {"$type": "string"}},
+            ),
+            IndexModel(
+                [("crypto_tx_hash", ASCENDING)], unique=True,
+                partialFilterExpression={"crypto_tx_hash": {"$type": "string"}},
+            ),
             IndexModel([("idempotency_key", ASCENDING)], unique=True, sparse=True),
         ]
 

@@ -8,6 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from beanie import PydanticObjectId
+from pymongo.errors import DuplicateKeyError
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel
 
@@ -505,7 +506,9 @@ async def create_deposit(payload: DepositCreate, user: CurrentUser):
         user_id=user.id,
         amount=to_decimal128(payload.amount),
         payment_mode=PaymentMode(payload.payment_mode),
-        utr_number=payload.utr_number,
+        # Blank -> None. "" is a string, so the unique partial index would
+        # treat two blank references as the same reference.
+        utr_number=(payload.utr_number or "").strip() or None,
         screenshot_url=payload.screenshot_url,
         user_remark=payload.user_remark,
         bank_account_id=PydanticObjectId(payload.bank_account_id) if payload.bank_account_id else None,
@@ -514,11 +517,20 @@ async def create_deposit(payload: DepositCreate, user: CurrentUser):
         crypto_asset=payload.crypto_asset if _is_crypto else None,
         crypto_network=payload.crypto_network if _is_crypto else None,
         crypto_address=payload.crypto_address if _is_crypto else None,
-        crypto_tx_hash=payload.crypto_tx_hash if _is_crypto else None,
+        crypto_tx_hash=((payload.crypto_tx_hash or "").strip() or None) if _is_crypto else None,
         cash_city=(payload.cash_city or "").strip() if _is_cash else None,
         cash_area=(payload.cash_area or "").strip() if _is_cash else None,
     )
-    await req.insert()
+    try:
+        await req.insert()
+    except DuplicateKeyError as e:
+        # A payment reference may be claimed once. Without this the user sees
+        # a 500 and retries, and the admin sees nothing explaining it.
+        field = "transaction hash" if "crypto_tx_hash" in str(e) else "UTR"
+        raise HTTPException(
+            status_code=409,
+            detail=f"This {field} has already been submitted on another deposit.",
+        ) from e
     # Scope-aware push fan-out — survives PWA force-stop / locked phone
     # AND only pings the admins/brokers who actually own this user, NOT
     # the whole platform. Compute the recipient set first so we can
