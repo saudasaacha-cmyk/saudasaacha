@@ -1638,6 +1638,33 @@ export type EntityUsersResponse = {
 
 type DateParams = { from_date?: string; to_date?: string; preset?: string };
 
+export type ScriptClientRow = {
+  user_id: string;
+  user_code: string;
+  username: string;
+  net_pnl: string;
+  net_bkg: string;
+  total_pnl: string;
+  trades: number;
+};
+
+export type ScriptRow = {
+  symbol: string;
+  segment_type: string;
+  net_pnl: string;
+  net_bkg: string;
+  total_pnl: string;
+  broker_view: string;
+  trades: number;
+  users: number;
+  clients: ScriptClientRow[];
+};
+
+export type ScriptsResponse = {
+  items: ScriptRow[];
+  period_label: string;
+};
+
 export const AccountsAPI = {
   summary: (params?: {
     scope?: string;
@@ -1647,6 +1674,11 @@ export const AccountsAPI = {
   }) =>
     unwrap<AccountsSummary>(
       api.get("/admin/accounts/summary", { params }),
+    ),
+
+  scripts: (params?: DateParams & { preset?: string }) =>
+    unwrap<ScriptsResponse>(
+      api.get("/admin/accounts/scripts", { params }),
     ),
 
   weeks: (numWeeks?: number) =>

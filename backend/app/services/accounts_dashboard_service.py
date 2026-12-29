@@ -299,6 +299,146 @@ async def client_totals_for_users(
     }
 
 
+async def _shape_script_rows(
+    scripts: dict[str, dict[str, Any]],
+    per_client: dict[tuple[str, Any], dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Folded totals → the wire shape, best script first, best client first."""
+    # Names for the clients that actually appear, not the whole pool.
+    uids = {uid for _sym, uid in per_client}
+    names = {
+        u.id: (u.user_code or "", u.full_name or u.user_code or "")
+        for u in await User.find({"_id": {"$in": list(uids)}}).to_list()
+    } if uids else {}
+
+    clients_by_script: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for (sym, uid), row in per_client.items():
+        code, name = names.get(uid, ("", ""))
+        clients_by_script[sym].append({
+            "user_id": str(uid),
+            "user_code": code,
+            "username": name,
+            "net_pnl": str(quantize_money(row["net_pnl"])),
+            "net_bkg": str(quantize_money(row["net_bkg"])),
+            "total_pnl": str(quantize_money(row["net_pnl"] - row["net_bkg"])),
+            "trades": row["trades"],
+        })
+
+    out: list[dict[str, Any]] = []
+    for sym, row in scripts.items():
+        kids = sorted(
+            clients_by_script[sym], key=lambda c: float(c["total_pnl"]), reverse=True
+        )
+        out.append({
+            "symbol": sym,
+            "segment_type": row["segment_type"],
+            "net_pnl": str(quantize_money(row["net_pnl"])),
+            "net_bkg": str(quantize_money(row["net_bkg"])),
+            "total_pnl": str(quantize_money(row["net_pnl"] - row["net_bkg"])),
+            # Broker view, so the page can show the house side of a script
+            # with the same sign convention the Actual P&L card uses.
+            "broker_view": str(quantize_money(-row["net_pnl"] + row["net_bkg"])),
+            "trades": row["trades"],
+            "users": len(kids),
+            "clients": kids,
+        })
+    out.sort(key=lambda r: float(r["total_pnl"]), reverse=True)
+    return out
+
+
+async def script_totals_for_users(
+    user_ids: list[PydanticObjectId],
+    start_utc: datetime | None,
+    end_utc: datetime | None,
+) -> list[dict[str, Any]]:
+    """`client_totals_for_users` split by script, with each script's clients
+    nested under it.
+
+    Deliberately the SAME two queries and the same math as that function —
+    realised P&L of positions CLOSED in the window (USD segments converted via
+    the position's locked rate), brokerage of trades EXECUTED in the window
+    minus reopen-superseded fills. Summing this list therefore reproduces the
+    KPI tiles exactly; if it ever stops doing so, one of the two drifted.
+
+    P&L is reported in the CLIENT's direction (what the client made or lost),
+    matching the per-user table on the same page rather than the broker-view
+    card above it. `total_pnl = net_pnl - net_bkg`, as in that table.
+
+    Clients ride along nested because both groupings come from one pass over
+    rows already in memory, so the drill-down costs no extra query and no
+    second round trip when a row is expanded.
+    """
+    if not user_ids:
+        return []
+
+    date_filter: dict[str, Any] | None = None
+    if start_utc or end_utc:
+        date_filter = {}
+        if start_utc:
+            date_filter["$gte"] = start_utc
+        if end_utc:
+            date_filter["$lte"] = end_utc
+
+    pos_q: dict[str, Any] = {"user_id": {"$in": user_ids}}
+    if date_filter:
+        pos_q["status"] = PositionStatus.CLOSED.value
+        pos_q["closed_at"] = date_filter
+    positions = await Position.find(pos_q).to_list()
+
+    trade_q: dict[str, Any] = {
+        "user_id": {"$in": user_ids},
+        "superseded_by_reopen": {"$ne": True},
+    }
+    if date_filter:
+        trade_q["executed_at"] = date_filter
+    trades = await Trade.find(trade_q).to_list()
+
+    fallback_usd_inr = to_decimal(market_data_service.get_usd_inr_rate())
+
+    # (symbol -> totals) and (symbol, user) -> totals, folded in one pass.
+    scripts: dict[str, dict[str, Any]] = {}
+    per_client: dict[tuple[str, Any], dict[str, Any]] = {}
+
+    def _script(sym: str, seg: str) -> dict[str, Any]:
+        row = scripts.get(sym)
+        if row is None:
+            row = scripts[sym] = {
+                "symbol": sym, "segment_type": seg,
+                "net_pnl": Decimal("0"), "net_bkg": Decimal("0"), "trades": 0,
+            }
+        return row
+
+    def _client(sym: str, seg: str, uid: Any) -> dict[str, Any]:
+        row = per_client.get((sym, uid))
+        if row is None:
+            row = per_client[(sym, uid)] = {
+                "user_id": uid, "symbol": sym,
+                "net_pnl": Decimal("0"), "net_bkg": Decimal("0"), "trades": 0,
+            }
+            _script(sym, seg)
+        return row
+
+    for p in positions:
+        sym = p.instrument.symbol
+        seg = p.instrument.segment
+        val = _realised_inr(p, fallback_usd_inr)
+        _script(sym, seg)["net_pnl"] += val
+        _client(sym, seg, p.user_id)["net_pnl"] += val
+
+    for t in trades:
+        sym = t.instrument.symbol
+        seg = t.instrument.segment
+        bkg = abs(to_decimal(t.brokerage))
+        row = _script(sym, seg)
+        row["net_bkg"] += bkg
+        row["trades"] += 1
+        crow = _client(sym, seg, t.user_id)
+        crow["net_bkg"] += bkg
+        crow["trades"] += 1
+
+    return await _shape_script_rows(scripts, per_client)
+
+
 async def compute_broker_totals(
     entity_id: PydanticObjectId,
     start_utc: datetime | None,

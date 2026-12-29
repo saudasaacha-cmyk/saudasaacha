@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useMemo, useRef, Fragment } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   BarChart, Bar, PieChart, Pie, Cell,
@@ -8,6 +8,7 @@ import {
 } from "recharts";
 import {
   ArrowDownRight, ArrowUpRight, BookOpen, Briefcase,
+  Layers,
   ChevronRight, DollarSign, Download,
   FileSpreadsheet, FileText, Loader2, PieChartIcon,
   RefreshCw, Search, TrendingUp, Trophy, UserPlus, Users, X,
@@ -20,6 +21,8 @@ import {
   type BrokerTotals,
   type EntityUserRow,
   type EntityUsersResponse,
+  type ScriptRow,
+  type ScriptsResponse,
 } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -37,15 +40,18 @@ const SUPER_ADMIN_TABS: TabDef[] = [
   { value: "all_users", label: "All Users", icon: <Users className="size-3.5" /> },
   { value: "brokers", label: "Brokers", icon: <Briefcase className="size-3.5" /> },
   { value: "sub_brokers", label: "Sub-Brokers", icon: <UserPlus className="size-3.5" /> },
+  { value: "scripts", label: "Scripts", icon: <Layers className="size-3.5" /> },
 ];
 const ADMIN_TABS: TabDef[] = [
   { value: "all_users", label: "All Users", icon: <Users className="size-3.5" /> },
   { value: "brokers", label: "Brokers", icon: <Briefcase className="size-3.5" /> },
   { value: "sub_brokers", label: "Sub-Brokers", icon: <UserPlus className="size-3.5" /> },
+  { value: "scripts", label: "Scripts", icon: <Layers className="size-3.5" /> },
 ];
 const BROKER_TABS: TabDef[] = [
   { value: "all_users", label: "All Users", icon: <Users className="size-3.5" /> },
   { value: "sub_brokers", label: "Sub-Brokers", icon: <UserPlus className="size-3.5" /> },
+  { value: "scripts", label: "Scripts", icon: <Layers className="size-3.5" /> },
 ];
 
 function downloadBlob(blob: Blob, filename: string) {
@@ -187,6 +193,7 @@ export default function AccountsDashboardPage() {
   });
 
   const isBrokerScope = scope === "brokers" || scope === "sub_brokers";
+  const isScriptScope = scope === "scripts";
 
   return (
     <div className="space-y-5">
@@ -305,13 +312,22 @@ export default function AccountsDashboardPage() {
       )}
 
       {/* ── Entity Cards / User Table ─────────────────────── */}
-      {isBrokerScope ? (
+      {isScriptScope ? (
+        <div className="space-y-4">
+          {/* Same pool totals card the other tabs show. The script rows
+              sum to it exactly (backend pins the identity), so leaving it
+              on screen is what lets the operator check the breakdown
+              against the week's headline figure. */}
+          {admin?.id ? <BrokerTotalsCard entityId={admin.id} dateParams={dateParams} /> : null}
+          <ScriptsTable dateParams={dateParams} />
+        </div>
+      ) : isBrokerScope ? (
         <BrokerEntities entities={entities} dateParams={dateParams} />
       ) : admin?.id ? (
         <AllUsersTable adminId={admin.id} dateParams={dateParams} />
       ) : null}
 
-      {data && (
+      {data && !isScriptScope && (
         <div className="text-xs text-muted-foreground">
           {data.filter.is_lifetime
             ? "Showing lifetime totals"
@@ -616,16 +632,6 @@ function BrokerTotalsCard({
             <span className={cn("font-semibold", color(data.actual_pnl))}>{fmt(data.actual_pnl)}</span>
           </div>
         </div>
-        <span
-          className={cn(
-            "shrink-0 rounded-full px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider ring-1 ring-inset",
-            actualPositive
-              ? "bg-emerald-500/10 text-emerald-500 ring-emerald-500/30"
-              : "bg-rose-500/10 text-rose-500 ring-rose-500/30",
-          )}
-        >
-          {actualPositive ? "▲ Profit" : "▼ Loss"}
-        </span>
       </div>
 
       {/* ── Composition tiles ────────────────────────────────── */}
@@ -1202,6 +1208,201 @@ function AllUsersTable({
           Fetch Data button. */}
       <BrokerTotalsCard entityId={adminId} dateParams={dateParams} />
       <UserPnlTable entityId={adminId} entityName="All Users" dateParams={dateParams} />
+    </div>
+  );
+}
+
+
+/* ═══════════════════════════════════════════════════════════════════ */
+/* Scripts — the week's P&L per instrument, clients nested underneath  */
+/* ═══════════════════════════════════════════════════════════════════ */
+
+const scriptFmt = (v: string | number) => {
+  const n = typeof v === "number" ? v : parseFloat(v);
+  const sign = n > 0 ? "+" : n < 0 ? "−" : "";
+  return `${sign}${Math.abs(n).toLocaleString("en-IN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+};
+const scriptColor = (v: string | number) => {
+  const n = typeof v === "number" ? v : parseFloat(v);
+  return n > 0 ? "text-emerald-500" : n < 0 ? "text-destructive" : "text-foreground/80";
+};
+
+/**
+ * Per-script P&L for the window the page's week filter is showing.
+ *
+ * Numbers are in the CLIENT's direction — what the clients made or lost on
+ * that instrument — matching the per-user table on the other tab rather than
+ * the broker-view hero card. Expanding a script lists the clients behind it;
+ * those rows arrive with the parent, so opening one costs no request.
+ */
+function ScriptsTable({
+  dateParams,
+}: {
+  dateParams: { from_date?: string; to_date?: string };
+}) {
+  const [open, setOpen] = useState<Set<string>>(new Set());
+  const [q, setQ] = useState("");
+
+  const { data, isLoading } = useQuery<ScriptsResponse>({
+    queryKey: ["admin", "accounts", "scripts", dateParams.from_date, dateParams.to_date],
+    queryFn: () => AccountsAPI.scripts(dateParams),
+  });
+
+  const items: ScriptRow[] = useMemo(() => {
+    const all = data?.items ?? [];
+    const needle = q.trim().toLowerCase();
+    if (!needle) return all;
+    return all.filter((r) => r.symbol.toLowerCase().includes(needle));
+  }, [data, q]);
+
+  const totals = useMemo(
+    () =>
+      items.reduce(
+        (a, r) => ({
+          net_pnl: a.net_pnl + parseFloat(r.net_pnl),
+          net_bkg: a.net_bkg + parseFloat(r.net_bkg),
+          total_pnl: a.total_pnl + parseFloat(r.total_pnl),
+          trades: a.trades + r.trades,
+        }),
+        { net_pnl: 0, net_bkg: 0, total_pnl: 0, trades: 0 },
+      ),
+    [items],
+  );
+
+  const toggle = (sym: string) =>
+    setOpen((prev) => {
+      const next = new Set(prev);
+      if (next.has(sym)) next.delete(sym);
+      else next.add(sym);
+      return next;
+    });
+
+  if (isLoading) {
+    return (
+      <div className="flex items-center justify-center py-12">
+        <Loader2 className="size-6 animate-spin text-primary" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-3 p-4">
+      <div className="relative max-w-xs">
+        <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
+        <Input
+          placeholder="Search scripts..."
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          className="pl-9"
+        />
+      </div>
+
+      {items.length === 0 ? (
+        <div className="py-6 text-center text-sm text-muted-foreground">
+          No trades closed in this period.
+        </div>
+      ) : (
+        <div className="overflow-x-auto rounded-lg border border-border/60">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-border/60 bg-card/60">
+                <th className="px-3 py-2.5 text-left text-xs font-semibold text-muted-foreground">Script</th>
+                <th className="px-3 py-2.5 text-left text-xs font-semibold text-muted-foreground">Segment</th>
+                <th className="px-3 py-2.5 text-right text-xs font-semibold text-muted-foreground">Clients</th>
+                <th className="px-3 py-2.5 text-right text-xs font-semibold text-muted-foreground">Trades</th>
+                <th className="px-3 py-2.5 text-right text-xs font-semibold text-muted-foreground">
+                  Net PNL <InfoTip text="Client P&L on this script — realized from positions closed inside the window." />
+                </th>
+                <th className="px-3 py-2.5 text-right text-xs font-semibold text-muted-foreground">
+                  Net BKG <InfoTip text="Brokerage the clients paid on this script in the window." />
+                </th>
+                <th className="px-3 py-2.5 text-right text-xs font-semibold text-muted-foreground">
+                  Total PNL <InfoTip text="Net PNL − Net BKG: what the clients kept. Positive means the clients made money on this script." />
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((r) => {
+                const isOpen = open.has(r.symbol);
+                return (
+                  <Fragment key={r.symbol}>
+                    <tr
+                      onClick={() => toggle(r.symbol)}
+                      className="cursor-pointer border-b border-border/40 transition-colors hover:bg-card/60"
+                    >
+                      <td className="px-3 py-2.5 font-medium">
+                        <span className="inline-flex items-center gap-1.5">
+                          <ChevronRight
+                            className={cn(
+                              "size-3.5 text-muted-foreground transition-transform",
+                              isOpen && "rotate-90",
+                            )}
+                          />
+                          {r.symbol}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2.5 text-xs text-muted-foreground">{r.segment_type}</td>
+                      <td className="px-3 py-2.5 text-right tabular-nums">{r.users}</td>
+                      <td className="px-3 py-2.5 text-right tabular-nums">{r.trades}</td>
+                      <td className={cn("px-3 py-2.5 text-right tabular-nums", scriptColor(r.net_pnl))}>
+                        {scriptFmt(r.net_pnl)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right tabular-nums text-foreground/80">
+                        {scriptFmt(r.net_bkg)}
+                      </td>
+                      <td className={cn("px-3 py-2.5 text-right font-semibold tabular-nums", scriptColor(r.total_pnl))}>
+                        {scriptFmt(r.total_pnl)}
+                      </td>
+                    </tr>
+
+                    {isOpen &&
+                      r.clients.map((c) => (
+                        <tr key={`${r.symbol}:${c.user_id}`} className="border-b border-border/30 bg-card/30">
+                          <td className="py-2 pl-10 pr-3 text-xs text-muted-foreground">{c.user_code}</td>
+                          <td className="px-3 py-2 text-xs" colSpan={2}>{c.username}</td>
+                          <td className="px-3 py-2 text-right text-xs tabular-nums">{c.trades}</td>
+                          <td className={cn("px-3 py-2 text-right text-xs tabular-nums", scriptColor(c.net_pnl))}>
+                            {scriptFmt(c.net_pnl)}
+                          </td>
+                          <td className="px-3 py-2 text-right text-xs tabular-nums text-foreground/70">
+                            {scriptFmt(c.net_bkg)}
+                          </td>
+                          <td className={cn("px-3 py-2 text-right text-xs font-semibold tabular-nums", scriptColor(c.total_pnl))}>
+                            {scriptFmt(c.total_pnl)}
+                          </td>
+                        </tr>
+                      ))}
+                  </Fragment>
+                );
+              })}
+            </tbody>
+            <tfoot>
+              <tr className="border-t border-border/60 bg-card/60 font-semibold">
+                <td className="px-3 py-2.5 text-xs uppercase tracking-wide text-muted-foreground">Total</td>
+                <td className="px-3 py-2.5" />
+                <td className="px-3 py-2.5 text-right tabular-nums">{items.length}</td>
+                <td className="px-3 py-2.5 text-right tabular-nums">{totals.trades}</td>
+                <td className={cn("px-3 py-2.5 text-right tabular-nums", scriptColor(totals.net_pnl))}>
+                  {scriptFmt(totals.net_pnl)}
+                </td>
+                <td className="px-3 py-2.5 text-right tabular-nums">{scriptFmt(totals.net_bkg)}</td>
+                <td className={cn("px-3 py-2.5 text-right tabular-nums", scriptColor(totals.total_pnl))}>
+                  {scriptFmt(totals.total_pnl)}
+                </td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      )}
+
+      {q.trim() && data?.items?.length ? (
+        <div className="text-xs text-muted-foreground">
+          Showing {items.length} of {data.items.length} scripts
+        </div>
+      ) : null}
     </div>
   );
 }

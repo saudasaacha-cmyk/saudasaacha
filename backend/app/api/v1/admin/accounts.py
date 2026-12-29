@@ -223,6 +223,57 @@ async def _make_entity(
     }
 
 
+def _resolve_window(
+    from_date: str | None,
+    to_date: str | None,
+    preset: str | None,
+) -> tuple[datetime | None, datetime | None]:
+    """The page's week filter → a UTC window. A preset wins over the dates.
+
+    Shared by every tile and table on /accounts-dashboard so they cannot
+    disagree about which week they are reporting. A bad date silently means
+    "no bound", which is the long-standing behaviour here.
+    """
+    now_ist = datetime.now(IST)
+    if preset and preset in _WEEK_PRESETS:
+        s, e = _WEEK_PRESETS[preset](now_ist)
+        return _to_utc(s), _to_utc(e)
+    start_utc: datetime | None = None
+    end_utc: datetime | None = None
+    if from_date or to_date:
+        try:
+            if from_date:
+                start_utc = _to_utc(datetime.strptime(from_date, "%Y-%m-%d").replace(tzinfo=IST))
+            if to_date:
+                end_utc = _to_utc(datetime.strptime(to_date, "%Y-%m-%d").replace(hour=23, minute=59, second=59, tzinfo=IST))
+        except ValueError:
+            pass
+    return start_utc, end_utc
+
+
+async def _pool_users(admin: User) -> list[User]:
+    """Every trading user in the admin's scope — the pool this page totals over.
+
+    Uses the thorough subtree resolver (NOT the flat assigned_admin_id
+    filter): for an ADMIN it pulls every client under their brokers /
+    sub-brokers even when assigned_admin_id wasn't propagated down the
+    chain; for a BROKER it's the whole broker_ancestry subtree. This is
+    what makes "All Users" actually show everyone under the entity —
+    broker AND sub-broker clients — per the operator's flow.
+    """
+    q: dict[str, Any] = {
+        "role": {"$in": TRADING_ROLES},
+        "status": {"$ne": UserStatus.CLOSED.value},
+        "is_demo": {"$ne": True},
+    }
+    if admin.role == UserRole.SUPER_ADMIN:
+        return await User.find(q).to_list()
+    scoped_ids = await scoped_user_ids(admin)
+    if not scoped_ids:
+        return []
+    return await User.find({**q, "_id": {"$in": scoped_ids}}).to_list()
+
+
 @router.get("/summary")
 async def accounts_summary(
     admin: CurrentAdmin,
@@ -232,22 +283,7 @@ async def accounts_summary(
     preset: str | None = Query(default=None),
     _: None = Depends(require_perm("users", "read")),
 ) -> APIResponse:
-    now_ist = datetime.now(IST)
-
-    start_utc: datetime | None = None
-    end_utc: datetime | None = None
-    if preset and preset in _WEEK_PRESETS:
-        s, e = _WEEK_PRESETS[preset](now_ist)
-        start_utc = _to_utc(s)
-        end_utc = _to_utc(e)
-    elif from_date or to_date:
-        try:
-            if from_date:
-                start_utc = _to_utc(datetime.strptime(from_date, "%Y-%m-%d").replace(tzinfo=IST))
-            if to_date:
-                end_utc = _to_utc(datetime.strptime(to_date, "%Y-%m-%d").replace(hour=23, minute=59, second=59, tzinfo=IST))
-        except ValueError:
-            pass
+    start_utc, end_utc = _resolve_window(from_date, to_date, preset)
 
     entities: list[dict[str, Any]] = []
     # Comprehensive scope (incl. broker subtree for ADMIN) so the
@@ -255,28 +291,7 @@ async def accounts_summary(
     # when a transferred broker's descendants weren't re-stamped.
     admin_scope = await scoped_user_filter(admin)
 
-    # Collect ALL user ids in scope for grand total
-    all_scope_query: dict[str, Any] = {
-        "role": {"$in": TRADING_ROLES},
-        "status": {"$ne": UserStatus.CLOSED.value},
-        "is_demo": {"$ne": True},
-    }
-    if admin.role == UserRole.SUPER_ADMIN:
-        all_users = await User.find(all_scope_query).to_list()
-    else:
-        # Use the thorough subtree resolver (NOT the flat assigned_admin_id
-        # filter): for an ADMIN it pulls every client under their brokers /
-        # sub-brokers even when assigned_admin_id wasn't propagated down the
-        # chain; for a BROKER it's the whole broker_ancestry subtree. This is
-        # what makes "All Users" actually show everyone under the entity —
-        # broker AND sub-broker clients — per the operator's flow.
-        scoped_ids = await scoped_user_ids(admin)
-        all_users = (
-            await User.find({**all_scope_query, "_id": {"$in": scoped_ids}}).to_list()
-            if scoped_ids
-            else []
-        )
-
+    all_users = await _pool_users(admin)
     all_ids = [u.id for u in all_users]
     grand_total = await _aggregate_for_users(all_ids, start_utc=start_utc, end_utc=end_utc)
 
@@ -420,6 +435,33 @@ async def accounts_weeks(
     _: None = Depends(require_perm("users", "read")),
 ) -> APIResponse:
     return APIResponse(data=ads.generate_week_options(num_weeks))
+
+
+# ── Per-script P&L ───────────────────────────────────────────────────
+@router.get("/scripts")
+async def accounts_scripts(
+    admin: CurrentAdmin,
+    from_date: str | None = Query(default=None),
+    to_date: str | None = Query(default=None),
+    preset: str | None = Query(default=None),
+    _: None = Depends(require_perm("users", "read")),
+) -> APIResponse:
+    """The week's P&L broken down by script, clients nested under each.
+
+    Same pool and same window as /summary, so the rows add up to the KPI
+    tiles on the page that renders them.
+    """
+    start_utc, end_utc = _resolve_window(from_date, to_date, preset)
+    pool = await _pool_users(admin)
+    items = await ads.script_totals_for_users(
+        [u.id for u in pool], start_utc, end_utc
+    )
+    return APIResponse(
+        data={
+            "items": items,
+            "period_label": _period_label(from_date, to_date, preset),
+        }
+    )
 
 
 # ── Broker totals (PNL sharing snapshot) ─────────────────────────────
