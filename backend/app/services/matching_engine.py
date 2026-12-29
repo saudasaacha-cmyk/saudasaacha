@@ -112,6 +112,61 @@ def _trade_number() -> str:
     return f"T{now_utc().strftime('%y%m%d')}{secrets.token_hex(4).upper()}"
 
 
+SLIPPAGE_CAP = Decimal("0.01")  # 1 % anti-tamper band on a browser-sent price
+
+
+def choose_fill_price(
+    *,
+    ltp: Decimal,
+    live_side: Decimal | None,
+    expected_price: Decimal | None,
+    is_squareoff: bool,
+    force_fill_price: Decimal | None = None,
+) -> tuple[Decimal, str | None]:
+    """The price a MARKET order books at, plus a log-event name when the
+    client's own number was refused.
+
+    Priority:
+
+    1. ``force_fill_price`` — admin "Manual" entry. An operator-supplied
+       negotiated price, honoured EXACTLY: no slippage cap, no live-side
+       override. Still subject to the caller's zero/negative sanity guard.
+    2. A SERVER-initiated squareoff's ``expected_price`` — the risk enforcer
+       passes the user's OWN stored bracket trigger, not a browser value, so
+       book it EXACTLY. Applying the 1 % cap here is what filled "SL 260 set
+       → closed at 255" when the tick lagged past the trigger. (EOD-rollover
+       / kill-switch squareoffs pass expected_price == ltp, so they are
+       unaffected.)
+    3. An ENTRY's ``expected_price`` — the bid/ask the order panel was
+       showing. Honoured only within ``SLIPPAGE_CAP`` of a price the SERVER
+       knows, which is what blocks browser-side tampering.
+    4. The live close side, else the LTP.
+
+    The cap in (3) needs a reference. With no live bid/ask AND no LTP there
+    is nothing to check the client's number against, so it is DROPPED and
+    the (zero) LTP returned — the caller's stale-feed guard then rejects the
+    order. Honouring it instead was a live hole: on 27-Dec a pentest account
+    worked 1000000BOB, a crypto contract that has never ticked (get_ltp()
+    returns 0, no depth), buying at "0.01" and selling at "1000.00" — 1000
+    qty, held 1 s, Rs 9,99,990 of fabricated profit, repeated at 0.50 / 1.00
+    / 100.00 over two days for ~Rs 11 lakh. Same family as the crossed-quote
+    arbitrage guarded above: never fill against a price only the client
+    asserts.
+    """
+    if force_fill_price is not None and force_fill_price > 0:
+        return force_fill_price, None
+    if is_squareoff and expected_price is not None and expected_price > 0:
+        return expected_price, None
+    if expected_price is not None and expected_price > 0:
+        reference = live_side if (live_side is not None and live_side > 0) else ltp
+        if not reference or reference <= 0:
+            return ltp, "matching_engine_expected_price_no_reference"
+        if abs(expected_price - reference) / reference <= SLIPPAGE_CAP:
+            return expected_price, None
+        return reference, "matching_engine_expected_price_outside_cap"
+    return (live_side if live_side is not None else ltp), None
+
+
 async def execute_market_order(
     order: Order,
     *,
@@ -147,7 +202,6 @@ async def execute_market_order(
     # needs the true LTP as its midpoint, not the chosen fill price.
     raw_ltp = ltp
 
-    fill_price = ltp
     bid: Decimal | None = None
     ask: Decimal | None = None
     quote: dict[str, Any] = {}
@@ -193,49 +247,25 @@ async def execute_market_order(
     else:
         live_side = bid if (bid is not None and bid > 0) else None
 
-    # Admin "Manual" entry — an operator-supplied fill price that must be
-    # honoured EXACTLY. No slippage cap, no live-side override: the admin
-    # Market-Watch "Manual" order books the position at this negotiated
-    # price and PnL accrues from it. Still subject to the zero/negative
-    # sanity guard below.
-    SLIPPAGE_CAP = Decimal("0.01")  # 1 %
-    if force_fill_price is not None and force_fill_price > 0:
-        fill_price = force_fill_price
-    # A SERVER-initiated squareoff carrying an expected_price is a bracket
-    # SL/TP fire — the risk enforcer passes the user's OWN stored trigger as
-    # `expected_price`. That is not a browser value, so honour it EXACTLY: the
-    # user set the barrier at that price and expects the close booked THERE,
-    # not at whatever LTP the (1–2 s) risk tick drifted to. The 1% anti-tamper
-    # cap below is for ENTRY orders only — applying it to bracket fires is what
-    # filled "SL 260 set → closed at 255" when the tick lagged >1% past the
-    # trigger. (EOD-rollover / kill-switch / zero-price squareoffs pass
-    # expected_price == ltp, so this books at ltp for them — no change.)
-    elif order.is_squareoff and expected_price is not None and expected_price > 0:
-        fill_price = expected_price
-    # Prefer the client-supplied expected price when it's within 1% of the
-    # current live side — that keeps ENTRY identical to what the order
-    # panel was showing, and the cap blocks any browser-side tampering.
-    elif expected_price is not None and expected_price > 0:
-        reference = live_side or ltp
-        if reference and reference > 0:
-            deviation = abs(expected_price - reference) / reference
-            if deviation <= SLIPPAGE_CAP:
-                fill_price = expected_price
-            else:
-                fill_price = live_side or ltp
-                logger.warning(
-                    "matching_engine_expected_price_outside_cap",
-                    extra={
-                        "expected": str(expected_price),
-                        "reference": str(reference),
-                        "deviation_pct": float(deviation) * 100,
-                    },
-                )
-        else:
-            fill_price = expected_price
-    elif live_side is not None:
-        fill_price = live_side
-    # else: keep ltp fallback
+    fill_price, _refused = choose_fill_price(
+        ltp=ltp,
+        live_side=live_side,
+        expected_price=expected_price,
+        is_squareoff=bool(order.is_squareoff),
+        force_fill_price=force_fill_price,
+    )
+    if _refused is not None:
+        logger.warning(
+            _refused,
+            extra={
+                "order_id": str(order.id),
+                "user_id": str(order.user_id),
+                "symbol": order.instrument.symbol,
+                "token": order.instrument.token,
+                "expected": str(expected_price),
+                "reference": str(live_side if live_side is not None else ltp),
+            },
+        )
 
     fill_price = quantize_money(fill_price)
 
