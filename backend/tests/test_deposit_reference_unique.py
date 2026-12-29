@@ -16,6 +16,9 @@ PARTIAL index on {$type: "string"}.
 
 from __future__ import annotations
 
+import inspect
+
+from app.api.v1.user import wallet
 from app.models.transaction import DepositRequest
 
 REF_FIELDS = ("utr_number", "crypto_tx_hash")
@@ -48,9 +51,6 @@ def test_they_are_partial_not_sparse():
 def test_a_blank_reference_is_stored_as_null_not_empty_string():
     """"" is a string, so two blank references would collide on the unique
     index and the second deposit would be refused. The route normalises."""
-    import inspect
-
-    from app.api.v1.user import wallet
 
     src = inspect.getsource(wallet.create_deposit)
     assert '(payload.utr_number or "").strip() or None' in src
@@ -58,9 +58,6 @@ def test_a_blank_reference_is_stored_as_null_not_empty_string():
 
 
 def test_a_reused_reference_is_refused_with_a_clear_message():
-    import inspect
-
-    from app.api.v1.user import wallet
 
     src = inspect.getsource(wallet.create_deposit)
     assert "DuplicateKeyError" in src, "a reused reference must not surface as a 500"

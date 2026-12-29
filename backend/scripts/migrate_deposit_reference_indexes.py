@@ -63,7 +63,9 @@ async def main():
     after = await col.index_information()
     print("\nafter:")
     for n, s in after.items():
-        print(f"   {n:24} key={s.get('key')} unique={s.get('unique')} partial={s.get('partialFilterExpression')}")
+        print(f"   {n:24} key={s.get('key')} unique={s.get('unique')}")
+        if s.get("partialFilterExpression"):
+            print(f"   {'':24} partial={s['partialFilterExpression']}")
     return 0
 
 raise SystemExit(asyncio.run(main()))
