@@ -13,10 +13,18 @@ Each row carries:
 The aggregate fields the dashboard cards lean on:
   • `opening_balance` — first row's balance_before
   • `closing_balance` — last row's balance_after
-  • `total_settlement_booked` — sum of magnitudes of every
-    SETTLEMENT_OUTSTANDING_BOOKED row in this window, so the user
-    sees the SETTLEMENT total prominently even if the ledger spans
-    multiple trades.
+  • `total_settlement_booked` — shortfall booked over this window
+    (SETTLEMENT_OUTSTANDING_BOOKED + SETTLEMENT_WRITEOFF, less any
+    close-ordering phantom netted back), so the user sees the
+    SETTLEMENT total prominently even if the ledger spans multiple
+    trades.
+  • `total_realised_pnl` — the CASH view of the trade result over this
+    window: what actually moved through the wallet, phantom-settlement
+    recoveries included. Reported BESIDE the shortfall above, never with
+    it folded in — `P&L + settlement = balance movement`.
+
+Both aggregates cover the whole window, not just the rows returned:
+`limit` and `types` shape the table, not the totals.
 
 Sanitisation: admin-internal transactions (REVERSAL of reopens,
 SETTLEMENT_OUTSTANDING_RECOVERY from reopen unwinds, manual ADJUSTMENT
@@ -31,6 +39,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, Query
@@ -38,6 +47,7 @@ from fastapi import APIRouter, Query
 from app.core.dependencies import CurrentUser
 from app.models.transaction import TransactionType, WalletTransaction
 from app.schemas.common import APIResponse
+from app.utils.decimal_utils import to_decimal
 
 router = APIRouter(prefix="/ledger", tags=["user-ledger"])
 
@@ -81,6 +91,66 @@ _SHORTFALL_TYPES: frozenset[TransactionType] = frozenset({
     TransactionType.SETTLEMENT_OUTSTANDING_BOOKED,
     TransactionType.SETTLEMENT_WRITEOFF,
 })
+
+_SHORTFALL_TYPE_NAMES: frozenset[str] = frozenset(t.value for t in _SHORTFALL_TYPES)
+
+# Trade result the wallet actually paid, as opposed to what was booked.
+_CASH_PNL_TYPE_NAMES: frozenset[str] = frozenset({
+    TransactionType.PNL.value,
+    TransactionType.CHARGES.value,
+})
+
+
+async def _window_totals(
+    user_id: Any,
+    date_q: dict[str, Any] | None,
+) -> tuple[Decimal, Decimal]:
+    """Cash-view realised P&L and net settlement booked for the whole window.
+
+    Aggregated independently of the returned row list on purpose: `rows` is
+    capped at `limit` and the ledger page filters it down to money movements,
+    so a total summed from those rows silently truncates the moment an account
+    outgrows one page — and reads 0 for P&L whenever the type filter is on.
+
+    A `reference_type=CLOSE` recovery is a close-ordering phantom: booked while
+    a sibling position still held the covering margin, netted back the moment
+    that margin freed. It DOES debit the wallet, so the cash view owes it, and
+    it cancels its own booking rather than standing as a shortfall. A MANUAL
+    recovery is money collected back afterwards and is left alone on both
+    counts. Same distinction as `tradebook_builder.settlement_rows` and
+    `accounts_dashboard_service._written_off_in_window` — all three must agree,
+    or `P&L + settlement = balance movement` stops holding.
+    """
+    match: dict[str, Any] = {"user_id": user_id}
+    if date_q:
+        match["created_at"] = date_q
+    grouped = await WalletTransaction.aggregate([
+        {"$match": match},
+        {"$group": {
+            "_id": {"t": "$transaction_type", "r": "$reference_type"},
+            "amount": {"$sum": {"$toDecimal": "$amount"}},
+        }},
+    ]).to_list()
+
+    pnl = Decimal("0")
+    booked = Decimal("0")
+    for g in grouped:
+        key = g.get("_id") or {}
+        amt = to_decimal(g["amount"])
+        ttype = key.get("t")
+        if ttype in _CASH_PNL_TYPE_NAMES:
+            pnl += amt
+        elif ttype in _SHORTFALL_TYPE_NAMES:
+            booked += abs(amt)
+        elif (
+            ttype == TransactionType.SETTLEMENT_OUTSTANDING_RECOVERY.value
+            and key.get("r") == "CLOSE"
+        ):
+            pnl += amt
+            booked -= abs(amt)
+    # A phantom netted in this window whose booking fell in an earlier one
+    # would otherwise render a negative shortfall on the card.
+    return pnl, max(booked, Decimal("0"))
 
 
 # Manual balance changes an ADMIN makes on a user's wallet (the admin
@@ -173,12 +243,14 @@ async def ledger(
     ),
 ):
     q: dict[str, Any] = {"user_id": user.id}
+    date_q: dict[str, Any] | None = None
     if from_date or to_date:
-        q["created_at"] = {}
+        date_q = {}
         if from_date:
-            q["created_at"]["$gte"] = from_date
+            date_q["$gte"] = from_date
         if to_date:
-            q["created_at"]["$lte"] = to_date
+            date_q["$lte"] = to_date
+        q["created_at"] = date_q
     # Optional server-side type filter. The user ledger page requests only
     # DEPOSIT / WITHDRAWAL / SETTLEMENT_* so those rows can't be crowded out of
     # the `limit` window by a busy account's TRADE / BROKERAGE / PNL rows.
@@ -189,10 +261,11 @@ async def ledger(
             q["transaction_type"] = {"$in": wanted}
     rows = await WalletTransaction.find(q).sort("+created_at").limit(limit).to_list()
 
+    realised_pnl, total_settlement_booked = await _window_totals(user.id, date_q)
+
     out = []
     opening = None
     closing = None
-    total_settlement_booked = 0.0
     for t in rows:
         d = float(str(t.amount))
         if opening is None:
@@ -200,11 +273,6 @@ async def ledger(
         closing = float(str(t.balance_after))
 
         is_settlement = t.transaction_type in _SHORTFALL_TYPES
-        if is_settlement:
-            # Magnitude of the booking — d is always negative on both
-            # shortfall rows, so abs() picks up the right number for the
-            # summary card.
-            total_settlement_booked += abs(d)
 
         label = _LABELS.get(t.transaction_type, t.transaction_type.value)
         # Admin manual wallet changes → show as a plain admin-initiated
@@ -233,7 +301,8 @@ async def ledger(
             "rows": out,
             "opening_balance": opening or 0.0,
             "closing_balance": closing or 0.0,
-            "total_settlement_booked": total_settlement_booked,
+            "total_settlement_booked": float(total_settlement_booked),
+            "total_realised_pnl": float(realised_pnl),
             "count": len(out),
         }
     )
