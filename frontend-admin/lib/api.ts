@@ -1619,6 +1619,10 @@ export type BrokerTotals = {
   net_client_bkg: string;
   total_of_both: string;
   written_off: string;
+  /** Absorbed shortfall later collected back by hand. Reported beside
+   *  `written_off`, never folded into it — the lifetime figure is already
+   *  net of this, the windowed one is not, which is why they differ. */
+  recovered: string;
   actual_pnl: string;
   sharing_pnl: string;
   sharing_bkg: string;

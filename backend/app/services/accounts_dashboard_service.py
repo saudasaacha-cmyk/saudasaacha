@@ -243,6 +243,45 @@ async def _written_off_in_window(
     return total if total > 0 else Decimal("0")
 
 
+async def _recovered_in_window(
+    user_ids: list[PydanticObjectId],
+    date_filter: dict[str, Any] | None,
+) -> Decimal:
+    """Shortfall the house absorbed and later collected back by hand.
+
+    `scripts/recover_writeoff.py` writes these: a debt the house had forgiven
+    and then asked the client to pay after all. That is a commercial decision,
+    not a correction, so it gets its own `SETTLEMENT_OUTSTANDING_RECOVERY` row
+    with `reference_type="MANUAL"`, and the script decrements
+    `Wallet.total_written_off` as it writes it.
+
+    Reported as its OWN figure and never folded into the write-off total. The
+    absorption and the collection almost always fall in different periods, so
+    netting it into the window the collection landed in would show that window
+    absorbing less than it really did, while the window that actually absorbed
+    it still shows the full amount. A CLOSE phantom is the opposite case and IS
+    netted — see `_written_off_in_window`.
+
+    This is also exactly why the lifetime and windowed write-off figures
+    disagree: the lifetime snapshot is already net of this, the windowed sum of
+    ledger rows is not. Surfacing it is what turns that gap from something that
+    reads as a reporting error into something an operator can account for.
+    """
+    if not user_ids:
+        return Decimal("0")
+    q: dict[str, Any] = {
+        "user_id": {"$in": user_ids},
+        "transaction_type": TransactionType.SETTLEMENT_OUTSTANDING_RECOVERY.value,
+        "reference_type": "MANUAL",
+    }
+    if date_filter:
+        q["created_at"] = date_filter
+    total = Decimal("0")
+    for t in await WalletTransaction.find(q).to_list():
+        total += abs(to_decimal(t.amount))
+    return total
+
+
 async def client_totals_for_users(
     user_ids: list[PydanticObjectId],
     start_utc: datetime | None,
@@ -556,6 +595,10 @@ async def compute_broker_totals(
             for w in wallets:
                 written_off += to_decimal(w.total_written_off)
 
+    # Collected back by hand after the house had already absorbed it. Its own
+    # figure, never folded into `written_off` above — see `_recovered_in_window`.
+    recovered = await _recovered_in_window(user_ids, date_filter)
+
     # Broker view
     broker_view_pnl = -net_client_pnl
     total_of_both = broker_view_pnl + net_client_bkg
@@ -642,6 +685,7 @@ async def compute_broker_totals(
         "broker_view_pnl": str(quantize_money(broker_view_pnl)),
         "total_of_both": str(quantize_money(total_of_both)),
         "written_off": str(quantize_money(written_off)),
+        "recovered": str(quantize_money(recovered)),
         "actual_pnl": str(quantize_money(actual_pnl)),
         "sharing_pnl": str(quantize_money(sharing_pnl)),
         "sharing_bkg": str(quantize_money(sharing_bkg)),
@@ -658,7 +702,8 @@ def _empty_broker_totals() -> dict[str, Any]:
     z = "0.00"
     return {
         "net_client_pnl": z, "net_client_bkg": z, "broker_view_pnl": z, "total_of_both": z,
-        "written_off": z, "actual_pnl": z, "sharing_pnl": z, "sharing_bkg": z,
+        "written_off": z, "recovered": z, "actual_pnl": z,
+        "sharing_pnl": z, "sharing_bkg": z,
         "total_deposits": z, "total_withdrawals": z,
         "share_pct": "0", "brokerage_share_pct": "0", "agreement_type": None, "client_count": 0,
     }
@@ -986,6 +1031,8 @@ def render_broker_totals_excel(
         ("NET CLIENT BKG", totals["net_client_bkg"]),
         ("TOTAL OF BOTH", totals["total_of_both"]),
         ("NEG. BAL. SETTLEMENT (AUTO)", totals["written_off"]),
+        *((("RECOVERED BY HAND", totals["recovered"]),)
+          if float(totals.get("recovered") or 0) else ()),
         ("ACTUAL PNL", totals["actual_pnl"]),
         ("SHARING PNL", totals["sharing_pnl"]),
         ("SHARING BKG", totals["sharing_bkg"]),
@@ -1136,6 +1183,8 @@ def render_broker_totals_pdf(
         ["TOTAL OF BOTH", _money_fmt(totals["total_of_both"])],
         ["ACTUAL PNL", _money_fmt(totals["actual_pnl"])],
         ["NEG. BAL. SETTLEMENT (AUTO)", _money_fmt(totals["written_off"])],
+        *((["RECOVERED BY HAND", _money_fmt(totals["recovered"])],)
+          if float(totals.get("recovered") or 0) else ()),
         ["SHARING PNL", _money_fmt(totals["sharing_pnl"])],
         ["SHARING BKG", _money_fmt(totals["sharing_bkg"])],
         ["TOTAL DEPOSITS", _money_fmt(totals["total_deposits"])],

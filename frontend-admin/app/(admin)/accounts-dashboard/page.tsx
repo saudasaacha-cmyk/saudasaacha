@@ -653,6 +653,20 @@ function BrokerTotalsCard({
           valueClass={Number(data.written_off) > 0 ? "text-rose-500" : undefined}
           hint="Stop-out shortfalls the house absorbed in this window (lifetime total if no filter). Always a cost."
         />
+        {/* Only when there is some: nearly every entity has none, and a
+            permanent 0.00 tile would just crowd the row. Recovering a
+            written-off shortfall is a deliberate commercial act (the client
+            is asked to pay a debt that was forgiven), so it is rare and
+            worth its own figure when it happens. Tinted green because it is
+            the one direction that gives money back to the house. */}
+        {Number(data.recovered) > 0 && (
+          <KpiTile
+            label="Recovered by Hand"
+            value={fmt(data.recovered)}
+            valueClass="text-emerald-500"
+            hint="Absorbed shortfall later collected back from the client. Shown separately, never subtracted from the tile on the left: the lifetime write-off figure is already net of this, the windowed one is not — this is the difference between them."
+          />
+        )}
       </div>
 
       {/* ── Sharing + cash flow + user count ──────────────────

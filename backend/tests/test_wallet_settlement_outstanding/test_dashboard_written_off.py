@@ -17,7 +17,10 @@ from bson import Decimal128
 from app.models.transaction import TransactionType, WalletTransaction
 from app.models.user import User, UserRole, UserStatus
 from app.models.wallet import Wallet
-from app.services.accounts_dashboard_service import _written_off_in_window
+from app.services.accounts_dashboard_service import (
+    _recovered_in_window,
+    _written_off_in_window,
+)
 from app.utils.time_utils import now_utc
 
 
@@ -120,3 +123,92 @@ async def test_scoped_to_the_given_users(pool):
 async def test_empty_pool_is_zero_not_everyone(db):
     await _mk("DASH00009", written_off="777", outstanding="0")
     assert await _written_off_in_window([], None) == 0
+
+
+# ── Recovered by hand ────────────────────────────────────────────────
+#
+# `scripts/recover_writeoff.py` collects back a shortfall the house had
+# already absorbed, and decrements `Wallet.total_written_off` as it does.
+# That is why the lifetime figure and the windowed sum of ledger rows
+# disagree by exactly the recovered amount — the snapshot is net of it, the
+# rows are not. The fix is NOT to net it in the window (the absorption and
+# the collection sit in different periods, so that would understate whichever
+# window the collection landed in). It is reported as its own figure instead.
+
+
+async def _recovery(uid, amount: str, ref_type: str, *, when=None) -> None:
+    t = WalletTransaction(
+        user_id=uid,
+        transaction_type=TransactionType.SETTLEMENT_OUTSTANDING_RECOVERY,
+        amount=Decimal128(amount),
+        reference_type=ref_type,
+        narration="recovered",
+    )
+    if when is not None:
+        t.created_at = when
+    await t.insert()
+
+
+@pytest.mark.asyncio
+async def test_a_manual_recovery_is_counted(pool):
+    a, b = pool
+    now = now_utc()
+    inside = {"$gte": now - timedelta(days=1), "$lte": now + timedelta(days=1)}
+    await _recovery(a.user_id, "-80", "MANUAL")
+
+    assert await _recovered_in_window([a.user_id, b.user_id], inside) == 80
+
+
+@pytest.mark.asyncio
+async def test_a_close_phantom_is_not_a_hand_recovery(pool):
+    """A CLOSE phantom is netted off the write-off instead — counting it here
+    too would report the same rupee twice across the two tiles."""
+    a, b = pool
+    now = now_utc()
+    inside = {"$gte": now - timedelta(days=1), "$lte": now + timedelta(days=1)}
+    await _recovery(a.user_id, "-80", "CLOSE")
+
+    assert await _recovered_in_window([a.user_id, b.user_id], inside) == 0
+
+
+@pytest.mark.asyncio
+async def test_each_recovery_lands_in_exactly_one_of_the_two_figures(pool):
+    """The property the pair of tiles rests on."""
+    a, b = pool
+    now = now_utc()
+    inside = {"$gte": now - timedelta(days=1), "$lte": now + timedelta(days=1)}
+    ids = [a.user_id, b.user_id]
+
+    await WalletTransaction(
+        user_id=a.user_id,
+        transaction_type=TransactionType.SETTLEMENT_WRITEOFF,
+        amount=Decimal128("-500"),
+        narration="absorbed",
+    ).insert()
+    await _recovery(a.user_id, "-200", "CLOSE")    # nets off the write-off
+    await _recovery(a.user_id, "-80", "MANUAL")    # its own figure
+
+    absorbed = await _written_off_in_window(ids, inside)
+    recovered = await _recovered_in_window(ids, inside)
+
+    assert absorbed == 300, "the CLOSE phantom, and only it, nets off"
+    assert recovered == 80, "the MANUAL collection stands on its own"
+    # Nothing counted twice, nothing lost: 500 booked = 200 netted + 80
+    # collected + 220 still out of pocket.
+    assert absorbed - recovered == 220
+
+
+@pytest.mark.asyncio
+async def test_recovered_respects_the_window(pool):
+    a, b = pool
+    now = now_utc()
+    await _recovery(a.user_id, "-80", "MANUAL", when=now - timedelta(days=60))
+    inside = {"$gte": now - timedelta(days=1), "$lte": now + timedelta(days=1)}
+
+    assert await _recovered_in_window([a.user_id, b.user_id], inside) == 0
+    assert await _recovered_in_window([a.user_id, b.user_id], None) == 80
+
+
+@pytest.mark.asyncio
+async def test_empty_pool_is_zero(db):
+    assert await _recovered_in_window([], None) == 0
