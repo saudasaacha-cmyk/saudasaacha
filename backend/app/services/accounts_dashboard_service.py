@@ -787,8 +787,24 @@ async def get_entity_users(
             "transaction_type": TransactionType.SETTLEMENT_WRITEOFF.value,
             "created_at": date_filter,
         }).to_list()
+        # ...minus the close-ordering phantoms among them. One booked while a
+        # sibling position still held the covering margin is netted back the
+        # moment that margin frees, and the wallet DOES pay it. Adding such a
+        # booking back into `net_pnl` below would cancel a debit that really
+        # happened and shrink the client's loss by exactly that amount. Same
+        # rule as `_written_off_in_window`, which the KPI tile already uses —
+        # these rows disagreed with that tile until this query existed.
+        netted_txns = await WalletTransaction.find({
+            "user_id": {"$in": user_ids},
+            "transaction_type": (
+                TransactionType.SETTLEMENT_OUTSTANDING_RECOVERY.value
+            ),
+            "reference_type": "CLOSE",
+            "created_at": date_filter,
+        }).to_list()
     else:
         writeoff_txns = []
+        netted_txns = []
 
     # Build per-user lookup dicts from the batch results
     pos_by_user: dict = defaultdict(list)
@@ -804,6 +820,8 @@ async def get_entity_users(
     written_off_by_user: dict = defaultdict(Decimal)
     for t in writeoff_txns:
         written_off_by_user[t.user_id] += abs(to_decimal(t.amount))
+    for t in netted_txns:
+        written_off_by_user[t.user_id] -= abs(to_decimal(t.amount))
 
     # ── Per-user aggregation in Python (no more DB calls) ────────────
     items = []
@@ -815,6 +833,11 @@ async def get_entity_users(
             written_off_val = written_off_by_user[uid]
         else:
             written_off_val = to_decimal(wallet.total_written_off) if wallet else Decimal("0")
+        # Goes negative only when a phantom booked in an earlier window is
+        # netted in this one. `net_pnl` wants the signed value — that netting
+        # was a real debit in THIS window — but the column is "what the house
+        # ate here", which can never be less than nothing.
+        written_off_shown = max(written_off_val, Decimal("0"))
 
         # `Position.realized_pnl` is the TRUE trade result: it carries the whole
         # loss, including the part the wallet could not pay. Adding the
@@ -833,7 +856,7 @@ async def get_entity_users(
         )
         total_pnl = net_pnl - net_bkg
 
-        if total_pnl == 0 and net_pnl == 0 and net_bkg == 0 and written_off_val == 0:
+        if total_pnl == 0 and net_pnl == 0 and net_bkg == 0 and written_off_shown == 0:
             continue
         _ok, _on = _owner_of(u)
         items.append({
@@ -845,7 +868,7 @@ async def get_entity_users(
             "net_pnl": str(quantize_money(net_pnl)),
             "net_bkg": str(quantize_money(net_bkg)),
             "total_pnl": str(quantize_money(total_pnl)),
-            "written_off": str(quantize_money(written_off_val)),
+            "written_off": str(quantize_money(written_off_shown)),
             "available_balance": str(quantize_money(available_bal)),
         })
 

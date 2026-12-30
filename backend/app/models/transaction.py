@@ -84,6 +84,39 @@ REALISED_PNL_TYPES: tuple[str, ...] = (
 )
 
 
+def realised_pnl_match() -> dict:
+    """Mongo clause selecting every cash-bearing row of a realised P&L.
+
+    `REALISED_PNL_TYPES` alone is not the whole cash view. A shortfall booked
+    while a sibling position still held the covering margin is netted back as
+    a `reference_type=CLOSE` recovery the moment that margin frees — and that
+    recovery DEBITS the wallet, so the balance movement owes it. Summing only
+    the three types above leaves it out and understates the loss by exactly
+    the amount that took the long way round.
+
+    A MANUAL recovery is deliberately excluded: it collects an older period's
+    debt, so counting it here would drag that loss into whichever period the
+    collection happened to land in and break the identity above. Same
+    distinction as `tradebook_builder.settlement_rows`,
+    `accounts_dashboard_service._written_off_in_window` and the user ledger's
+    `_window_totals` — they all have to agree.
+
+    Spread into a `$match` beside the caller's own keys:
+    `{"user_id": ..., "created_at": ..., **realised_pnl_match()}`.
+    """
+    return {
+        "$or": [
+            {"transaction_type": {"$in": list(REALISED_PNL_TYPES)}},
+            {
+                "transaction_type": (
+                    TransactionType.SETTLEMENT_OUTSTANDING_RECOVERY.value
+                ),
+                "reference_type": "CLOSE",
+            },
+        ]
+    }
+
+
 class TransactionStatus(StrEnum):
     PENDING = "PENDING"
     COMPLETED = "COMPLETED"

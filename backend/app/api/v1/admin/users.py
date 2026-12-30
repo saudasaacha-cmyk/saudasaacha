@@ -24,9 +24,9 @@ from app.core.security import hash_password
 from app.models.audit_log import AuditAction
 from app.models.position import Position, PositionStatus
 from app.models.transaction import (
-    REALISED_PNL_TYPES,
     TransactionType,
     WalletTransaction,
+    realised_pnl_match,
 )
 from app.models.user import User, UserRole, UserStatus
 from app.schemas.admin.common import (
@@ -152,9 +152,9 @@ async def _weekly_pnl_map(user_ids: list[PydanticObjectId]) -> dict[str, float]:
     NET, not gross: summing only PNL rows made the column (a) gross, with
     brokerage never subtracted, and (b) sticky after a delete — deleting a
     closed trade posts a REVERSAL row, not a PNL row, so the deleted trade's
-    P&L lingered forever. `REALISED_PNL_TYPES` carries CHARGES (brokerage),
-    REVERSAL (delete / reopen / edit undo) and both stop-out settlement legs,
-    so deleting a close nets its whole footprint back to zero. Operator:
+    P&L lingered forever. `realised_pnl_match()` carries CHARGES (brokerage),
+    REVERSAL (delete / reopen / edit undo) and the close-ordering settlement
+    phantom, so deleting a close nets its whole footprint back to zero. Operator:
     "trade delete karne par pnl and brokerage dono weekly se hat jaye."
     """
     now_i = now_ist()
@@ -170,8 +170,8 @@ async def _weekly_pnl_map(user_ids: list[PydanticObjectId]) -> dict[str, float]:
                 {
                     "$match": {
                         "user_id": {"$in": user_ids},
-                        "transaction_type": {"$in": list(REALISED_PNL_TYPES)},
                         "created_at": {"$gte": week_start},
+                        **realised_pnl_match(),
                     }
                 },
                 {"$group": {"_id": "$user_id", "pnl": {"$sum": {"$toDouble": "$amount"}}}},
