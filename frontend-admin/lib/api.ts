@@ -1062,7 +1062,7 @@ export const ReportsAdminAPI = {
     limit?: number;
   }) => unwrap<any>(api.get("/admin/reports/similar-activity", { params })),
   // Fills vs the price the client was shown.
-  slippage: (params: { days?: number; group_by?: "user" | "symbol"; limit?: number }) =>
+  slippage: (params: { days?: number; group_by?: "user" | "symbol" | "user_symbol"; limit?: number }) =>
     unwrap<any>(api.get("/admin/reports/slippage", { params })),
   // Fill timing + how stale the price was at each fill.
   latency: (params: { days?: number; stale_ms?: number; limit?: number }) =>

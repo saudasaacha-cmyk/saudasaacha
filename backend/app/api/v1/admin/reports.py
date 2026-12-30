@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 
 from app.core.dependencies import CurrentAdmin, require_perm, scoped_user_ids
+from app.models._base import OrderType
 from app.models.order import Order, OrderStatus
 from app.models.position import Position, PositionStatus
 from app.models.trade import Trade
@@ -648,20 +649,57 @@ def _execution_scope_match(since: datetime, scope: list[Any] | None) -> dict[str
     return match
 
 
+# A fill carries BROKER SPREAD only when the matching engine actually applied
+# one: a MARKET fill that is not a bracket SL/TP fire. `_exact_close` in
+# matching_engine deliberately forgoes the markup on SL_HIT / TP_HIT so the
+# user exits at exactly their trigger, so those fills' `markup` is the
+# trigger-vs-LTP gap, not revenue — 1.3 M of 3.5 M over 30 days when measured.
+# A parked LIMIT / SL-M books at the user's own price, so its markup is
+# limit-minus-LTP, also not revenue.
+#
+# ponytail: an admin MANUAL entry (force_fill_price) books off-LTP too and has
+# no persisted flag to spot it; measured at 0 fills in 30 days, so it is left
+# in. Stamp a flag on Trade if operators start using it in volume.
+_SPREAD_FILL_EXPR = {
+    "$and": [
+        # No recorded markup means nothing was measured, not a zero spread.
+        {"$ne": [{"$ifNull": ["$markup", None]}, None]},
+        {"$eq": [{"$first": "$_o.order_type"}, OrderType.MARKET.value]},
+        {
+            "$not": [
+                {
+                    "$in": [
+                        {"$ifNull": [{"$first": "$_o.close_reason"}, ""]},
+                        ["SL_HIT", "TP_HIT"],
+                    ]
+                }
+            ]
+        },
+    ]
+}
+
+
 @router.get("/slippage")
 async def slippage_report(
     admin: CurrentAdmin,
     days: int = Query(default=7, ge=1, le=90),
-    group_by: str = Query(default="user", pattern="^(user|symbol)$"),
+    group_by: str = Query(default="user", pattern="^(user|symbol|user_symbol)$"),
     limit: int = Query(default=50, ge=1, le=200),
     _: None = Depends(require_perm("reports", "read")),
 ) -> APIResponse[Any]:
-    """Where fills landed against the price the client was shown.
+    """Broker spread earned, and where fills landed against the quoted price.
+
+    `spread_value` is the revenue side: the half-spread this platform added to
+    a fill, as money. It is summed on the ABSOLUTE markup because the sign only
+    says which side was taken — a BUY books at LTP+half (markup positive) and a
+    SELL at LTP-half (markup negative), and BOTH are earnings. Summing the
+    signed value let the two cancel and could report a negative month.
 
     Slippage is signed from the CLIENT's side: positive means they got a worse
     price than their screen quoted (paid more buying, received less selling).
-    `markup` is the spread this platform added, so it is the revenue side of
-    the same fill.
+    It can only be measured on fills that recorded an `expected_price`, which
+    is a different and smaller set than the spread-bearing fills — hence the
+    two separate counts.
 
     Only fills recorded after execution capture went live carry these numbers;
     older trades have nothing to compare and are left out rather than counted
@@ -671,18 +709,50 @@ async def slippage_report(
     match = _execution_scope_match(since, await scoped_user_ids(admin))
     if match is None:
         return APIResponse(data={"rows": [], "totals": {}, "days": days, "group_by": group_by})
-    match["expected_price"] = {"$ne": None}
+    # Either number is worth a row: a spread-bearing fill need not have
+    # recorded an expected_price, and vice versa.
+    match["$or"] = [{"markup": {"$ne": None}}, {"expected_price": {"$ne": None}}]
 
-    key = "$user_id" if group_by == "user" else "$instrument.symbol"
-    rows = await Trade.aggregate(
+    if group_by == "symbol":
+        key: Any = "$instrument.symbol"
+    elif group_by == "user_symbol":
+        key = {"u": "$user_id", "s": "$instrument.symbol"}
+    else:
+        key = "$user_id"
+
+    group_fields: dict[str, Any] = {
+        # Fills the slippage columns are measured over.
+        "fills": {"$sum": {"$cond": ["$has_expected", 1, 0]}},
+        "avg_slip": {"$avg": "$slip"},
+        "worst_slip": {"$max": "$slip"},
+        "best_slip": {"$min": "$slip"},
+        # Fills the spread columns are measured over — a different set.
+        "spread_fills": {"$sum": {"$cond": ["$is_spread", 1, 0]}},
+        "spread_value": {"$sum": {"$multiply": ["$spread", "$quantity"]}},
+    }
+
+    facet = await Trade.aggregate(
         [
             {"$match": match},
+            {
+                "$lookup": {
+                    "from": "orders",
+                    "localField": "order_id",
+                    "foreignField": "_id",
+                    "as": "_o",
+                }
+            },
             {
                 "$project": {
                     "key": key,
                     "quantity": 1,
+                    "has_expected": {"$ne": [{"$ifNull": ["$expected_price", None]}, None]},
+                    "is_spread": _SPREAD_FILL_EXPR,
                     # Client-side sign: buying above / selling below the quoted
-                    # price both count as slippage against the client.
+                    # price both count as slippage against the client. Null when
+                    # no expected_price was recorded - $avg / $max / $min skip
+                    # nulls, so those fills sit out of the slippage columns
+                    # instead of being counted as a zero.
                     "slip": {
                         "$multiply": [
                             {
@@ -694,52 +764,74 @@ async def slippage_report(
                             {"$cond": [{"$eq": ["$action", "BUY"]}, 1, -1]},
                         ]
                     },
-                    "markup": {
+                    # Absolute: see the docstring - the sign is the side taken,
+                    # not the direction of the earning.
+                    "spread": {
                         "$cond": [
-                            {"$eq": [{"$ifNull": ["$markup", None]}, None]},
+                            _SPREAD_FILL_EXPR,
+                            {"$abs": {"$toDouble": {"$ifNull": ["$markup", 0]}}},
                             0,
-                            {"$toDouble": "$markup"},
                         ]
                     },
                 }
             },
             {
-                "$group": {
-                    "_id": "$key",
-                    "fills": {"$sum": 1},
-                    "avg_slip": {"$avg": "$slip"},
-                    "worst_slip": {"$max": "$slip"},
-                    "best_slip": {"$min": "$slip"},
-                    "markup_value": {"$sum": {"$multiply": ["$markup", "$quantity"]}},
+                "$facet": {
+                    "rows": [
+                        {"$group": {"_id": "$key", **group_fields}},
+                        {"$sort": {"spread_value": -1}},
+                        {"$limit": limit},
+                    ],
+                    # Totals come from the WHOLE window, not the capped row
+                    # list, so the KPI tiles stay true when the table is cut
+                    # at `limit` - which it always is under user_symbol.
+                    "totals": [{"$group": {"_id": None, **group_fields}}],
                 }
             },
-            {"$sort": {"fills": -1}},
-            {"$limit": limit},
         ]
     ).to_list()
 
-    if group_by == "user":
-        users = await User.find({"_id": {"$in": [r["_id"] for r in rows]}}).to_list()
-        names = {u.id: u for u in users}
-        for r in rows:
-            u = names.get(r["_id"])
-            r["label"] = getattr(u, "full_name", "") or getattr(u, "user_code", "") or str(r["_id"])
-            r["user_id"] = str(r["_id"])
-    else:
+    block = facet[0] if facet else {"rows": [], "totals": []}
+    rows = block.get("rows") or []
+
+    if group_by == "symbol":
         for r in rows:
             r["label"] = r["_id"]
+    else:
+        ids = [(r["_id"]["u"] if group_by == "user_symbol" else r["_id"]) for r in rows]
+        users = await User.find({"_id": {"$in": ids}}).to_list() if ids else []
+        names = {u.id: u for u in users}
+        for r in rows:
+            uid = r["_id"]["u"] if group_by == "user_symbol" else r["_id"]
+            u = names.get(uid)
+            r["label"] = getattr(u, "full_name", "") or getattr(u, "user_code", "") or str(uid)
+            r["user_id"] = str(uid)
+            if group_by == "user_symbol":
+                r["symbol"] = r["_id"]["s"]
+
+    def _clean(r: dict[str, Any]) -> dict[str, Any]:
+        r.pop("_id", None)
+        for k in ("avg_slip", "worst_slip", "best_slip"):
+            r[k] = round(r[k], 4) if r.get(k) is not None else 0.0
+        r["spread_value"] = round(r.get("spread_value") or 0.0, 2)
+        return r
 
     for r in rows:
-        r.pop("_id", None)
-        r["avg_slip"] = round(r["avg_slip"], 4)
-        r["worst_slip"] = round(r["worst_slip"], 4)
-        r["best_slip"] = round(r["best_slip"], 4)
-        r["markup_value"] = round(r["markup_value"], 2)
+        _clean(r)
 
-    totals = {
-        "fills": sum(r["fills"] for r in rows),
-        "markup_value": round(sum(r["markup_value"] for r in rows), 2),
-    }
+    totals_rows = block.get("totals") or []
+    totals = (
+        _clean(dict(totals_rows[0]))
+        if totals_rows
+        else {
+            "fills": 0,
+            "spread_fills": 0,
+            "spread_value": 0.0,
+            "avg_slip": 0.0,
+            "worst_slip": 0.0,
+            "best_slip": 0.0,
+        }
+    )
     return APIResponse(data={"rows": rows, "totals": totals, "days": days, "group_by": group_by})
 
 
