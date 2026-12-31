@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from beanie import PydanticObjectId
@@ -14,6 +15,7 @@ from app.models.watchlist import Watchlist, WatchlistItem
 from app.schemas.common import APIResponse
 from app.schemas.trading import WatchlistAddItem, WatchlistCreate
 from app.services import instrument_service, market_data_service
+from app.utils.spread import apply_display_spread
 
 logger = logging.getLogger(__name__)
 
@@ -573,8 +575,17 @@ async def quotes(watchlist_id: str, user: CurrentUser):
     # (they'd render with a frozen last price).
     items = await _drop_expired_items(items)
 
-    quotes = await market_data_service.get_quotes([it.instrument_token for it in items])
-    meta = await _instrument_meta([it.instrument_token for it in items])
+    tokens = [it.instrument_token for it in items]
+    quotes = await market_data_service.get_quotes(tokens)
+    # Carry THIS user's spread. The Favourites rows read bid/ask straight off
+    # this response (and re-poll it every 2 s), so an unadjusted answer here
+    # overwrites whatever the WS frames just applied — the panel showed the
+    # raw book while the order ticket beside it showed the spread one.
+    cfgs = await asyncio.gather(
+        *(market_data_service.user_spread_cfg(str(user.id), t) for t in tokens)
+    )
+    quotes = [apply_display_spread(q, c) for q, c in zip(quotes, cfgs, strict=True)]
+    meta = await _instrument_meta(tokens)
     return APIResponse(
         data=[
             {

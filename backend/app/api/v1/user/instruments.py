@@ -20,6 +20,7 @@ from app.schemas.trading import InstrumentOut, QuoteOut
 from app.services import instrument_service, market_data_service
 from app.services.binance_catalogue_service import MANAGED_SEGMENTS
 from app.services.binance_futures_service import binance_futures
+from app.utils.spread import apply_display_spread
 
 logger = logging.getLogger(__name__)
 
@@ -803,6 +804,9 @@ async def get_instrument(token: str, user: CurrentUser):
 @router.get("/{token}/quote", response_model=APIResponse[QuoteOut])
 async def get_quote(token: str, user: CurrentUser):
     q = await market_data_service.get_quote(token)
+    # Same spread the WS frames and the batch seed carry, so no surface
+    # disagrees with another about the same instrument.
+    q = apply_display_spread(q, await market_data_service.user_spread_cfg(str(user.id), token))
     return APIResponse(data=q)
 
 

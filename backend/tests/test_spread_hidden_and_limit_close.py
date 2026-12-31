@@ -169,6 +169,9 @@ def test_hidden_flag_does_not_reach_the_execution_path():
         ("app.core.ws_hub", "MarketTickHub"),
         ("app.api.ws.market_ws", "_apply_user_spread"),
         ("app.api.v1.user.instruments", "quotes_batch"),
+        # The REST surfaces the Favourites list and the chart seed read from.
+        ("app.api.v1.user.instruments", "get_quote"),
+        ("app.api.v1.user.marketwatch", "quotes"),
     ],
 )
 def test_every_display_surface_uses_the_shared_helper(module, symbol):
@@ -180,10 +183,19 @@ def test_every_display_surface_uses_the_shared_helper(module, symbol):
     import importlib
     import inspect
 
-    src = inspect.getsource(getattr(importlib.import_module(module), symbol))
+    mod = importlib.import_module(module)
+    src = inspect.getsource(getattr(mod, symbol))
     assert "apply_display_spread" in src
     # The giveaway of a re-implementation.
     assert "/ 2.0" not in src, "re-derives the half-spread instead of delegating"
+    # Calling it is not importing it. `quotes_batch` shipped to prod calling a
+    # name the module never imported: the source string was there, so this test
+    # passed, and every request to the endpoint raised NameError. Python only
+    # resolves a function-body name when the line runs, so importing the module
+    # proves nothing — the name has to be in the module's globals.
+    assert "apply_display_spread" in vars(mod), (
+        f"{module} calls apply_display_spread but never imports it"
+    )
 
 
 def test_the_global_feed_overlay_honours_the_flag():
