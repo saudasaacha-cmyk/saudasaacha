@@ -163,23 +163,32 @@ export function OrderPanel({ instrument, ltp, bid, ask, open, high, low, close, 
   // honoured only in the feed overlays left the spread plainly visible here
   // however the segment was configured.
   const spreadHidden = Boolean(effSettings?.spread_hidden);
-  const spreadPips = spreadHidden
-    ? 0
-    : Number(effSettings?.spread_pips ?? 0) || 0;
+  const spreadPips = Number(effSettings?.spread_pips ?? 0) || 0;
   const spreadType = String(effSettings?.spread_type ?? "fixed").toLowerCase();
   const _rawBid = bid ?? 0;
   const _rawAsk = ask ?? 0;
-  let dispBid = _rawBid;
-  let dispAsk = _rawAsk;
+  // What the order actually BOOKS at. Mirrors the server's spread step
+  // (`matching_engine`: raw_ltp ± half, or the live book when floating and
+  // already wide enough) — which OVERWRITES whatever `choose_fill_price`
+  // returned, so this is the fill regardless of what the panel displays.
+  let execBid = _rawBid;
+  let execAsk = _rawAsk;
   if (spreadPips > 0 && ltp > 0) {
     const half = spreadPips / 2;
     const liveSpread = _rawBid > 0 && _rawAsk > 0 ? _rawAsk - _rawBid : 0;
     if (spreadType !== "floating" || liveSpread < spreadPips) {
-      dispAsk = ltp + half;
-      dispBid = ltp - half;
+      execAsk = ltp + half;
+      execBid = ltp - half;
     }
     // floating + wide-enough live book → keep the raw bid/ask
   }
+  // What the panel SHOWS. `spreadHiddenFromFeed` hides the spread from the
+  // quoted book ONLY — never from the price the order books at. Zeroing the
+  // pips for both is what made the optimistic position row paint the raw ask
+  // and then jump by half a spread when the server's real fill landed a
+  // second later: the trader read it as the entry price being changed.
+  const dispBid = spreadHidden ? _rawBid : execBid;
+  const dispAsk = spreadHidden ? _rawAsk : execAsk;
 
   // Server-resolved lot defaults — drive the stepper min, max and default.
   // `minLots` = min lots per order, `orderLots` = max lots per order.
@@ -244,7 +253,9 @@ export function OrderPanel({ instrument, ltp, bid, ask, open, high, low, close, 
   // booked at execution — otherwise the user sees a number that's off by
   // half-spread × quantity. LIMIT orders use the user-entered price as
   // they always did.
-  const sideQuote = side === "BUY" ? (dispAsk || ltp || 0) : (dispBid || ltp || 0);
+  // exec, not disp: notional, margin and the optimistic row must all read
+  // the booking price even when the book on screen hides the spread.
+  const sideQuote = side === "BUY" ? (execAsk || ltp || 0) : (execBid || ltp || 0);
   const refPrice = orderType === "MARKET" ? (sideQuote || ltp) : Number(price || ltp);
   const notional = qty * refPrice;
 

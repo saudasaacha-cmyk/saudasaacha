@@ -32,6 +32,10 @@ EnvironmentFile=/opt/saudasaacha/backend/.env
 Environment=RUN_FEED_LOOP=true
 Environment=FEED_GROUP=global
 Environment=RUN_SEED_ON_STARTUP=false
+# Pass cost measured at ~33 ms once the feed left the HTTP workers, so the
+# 100 ms sleep -- not CPU -- was the ceiling. Halved it to publish the book
+# nearer the rate Binance sends it (~55/s).
+Environment=MARKET_TICK_SEC=0.05
 ExecStart=/opt/saudasaacha/backend/.venv/bin/uvicorn app.main:app \
     --host 127.0.0.1 \
     --port 8002 \

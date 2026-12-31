@@ -208,6 +208,41 @@ def test_the_global_feed_overlay_honours_the_flag():
     assert 'cfg.get("spread_hidden")' in inspect.getsource(_apply_admin_spread)
 
 
+def test_the_panel_prices_the_fill_off_the_spread_even_when_it_is_hidden():
+    """`spreadHiddenFromFeed` hides the spread from the QUOTED BOOK only.
+
+    The panel zeroed `spreadPips` when the flag was on, which killed the
+    derivation for the displayed book AND for the booking price behind it. The
+    optimistic position row then painted the raw ask, and a second later the
+    server's real fill (`raw_ltp ± half`, which overwrites choose_fill_price)
+    replaced it — a BUY at a 10-pip spread jumped 50,934.72 → 50,939.71 and
+    read as the entry price silently changing. Margin and Total value were
+    understated by half a spread for the same reason.
+    """
+    import pathlib
+
+    src = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "frontend-user" / "components" / "trading" / "OrderPanel.tsx"
+    ).read_text()
+
+    # The booking price must come off the FULL pips, never the hidden-zeroed one.
+    assert "const spreadPips = Number(effSettings?.spread_pips ?? 0) || 0;" in src, (
+        "spreadPips must not be zeroed by the hidden flag"
+    )
+    # The hidden flag may only reach the DISPLAYED book.
+    assert "const dispBid = spreadHidden ? _rawBid : execBid;" in src
+    assert "const dispAsk = spreadHidden ? _rawAsk : execAsk;" in src
+    # Notional / margin / optimistic entry read the booking price, not the book.
+    assert 'side === "BUY" ? (execAsk || ltp || 0) : (execBid || ltp || 0)' in src
+
+    # expected_price must keep carrying the DISPLAYED side price. It is honoured
+    # verbatim inside SLIPPAGE_CAP, and the spread step then re-derives the fill
+    # from raw_ltp — feeding it an already-widened price risks a second markup.
+    assert "const sellPrice = dispBid;" in src
+    assert "const buyPrice = dispAsk;" in src
+
+
 def test_the_order_panel_is_told_the_flag():
     """The panel never reads the feed's bid/ask — it rebuilds them from the
     mid — so the flag is useless there unless the API sends it."""
