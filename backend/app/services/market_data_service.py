@@ -681,7 +681,9 @@ async def _apply_admin_spread(token: str, quote: dict[str, Any]) -> dict[str, An
     0.50 for XAUUSD, 5 for NIFTY). Zero or negative → no spread mod.
 
     Skipped when `spread_pips <= 0` so admin can opt out by leaving the
-    field blank.
+    field blank, and entirely when `spreadHiddenFromFeed` is on for the
+    segment — there the book is published untouched and only the fill is
+    marked up.
     """
     try:
         ltp = float(quote.get("ltp") or 0)
@@ -699,6 +701,12 @@ async def _apply_admin_spread(token: str, quote: dict[str, Any]) -> dict[str, An
 
         admin_row = resolve_admin_row(seg_type, symbol)
         cfg = await resolve_spread(admin_row, symbol)
+        # Hidden spread: leave the book exactly as the exchange sent it. The
+        # matching engine still marks the fill up off the LTP (which this
+        # overlay never touches), so the markup is taken without ever being
+        # shown. Opt-in per segment via `spreadHiddenFromFeed`.
+        if cfg.get("spread_hidden"):
+            return quote
         pips = float(cfg.get("spread_pips") or 0)
         if pips <= 0:
             return quote

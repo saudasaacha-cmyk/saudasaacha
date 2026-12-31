@@ -64,6 +64,16 @@ class Trade(TimestampMixin):
     bid_at_fill: Money | None = None
     ask_at_fill: Money | None = None
     markup: Money | None = None  # fill − reference: the spread we took
+    # The broker spread actually applied to this fill, per unit, as a positive
+    # number. `markup` cannot answer that on its own: a parked LIMIT's markup
+    # is limit-minus-LTP and a bracket SL_HIT's is the trigger gap, neither of
+    # which is revenue. The reports used to INFER it from order_type +
+    # close_reason, which stops working the moment `spreadOnLimitClose` is
+    # toggled — the settings that governed a historical fill are long gone, so
+    # the only honest record is what was taken at the time. None on fills
+    # booked before this field existed; those still fall back to the
+    # inference. 0 means a spread-eligible fill that was configured at zero.
+    spread_applied: Money | None = None
     tick_age_ms: int | None = None  # how old the feed tick was when we filled
     fill_latency_ms: int | None = None  # order accepted → filled
 

@@ -118,6 +118,14 @@ async def _register_token_segment(tok: str, meta: dict[str, Any]) -> None:
                         meta.setdefault("token_spread", {})[tok] = {
                             "pips": pips,
                             "type": str(s.get("spread_type") or "fixed"),
+                            # Suppress THIS user's personal widening. Note the
+                            # shared broadcast is already overlaid upstream by
+                            # resolve_spread's platform tier, which no per-user
+                            # frame can undo (the untouched book is deliberately
+                            # not published to clients). So a pool-level hidden
+                            # flag hides the pool's own markup; hiding the
+                            # platform's needs the flag set at segment level.
+                            "hidden": bool(s.get("spread_hidden")),
                         }
                 except Exception:
                     logger.debug("token_spread_resolve_failed token=%s", tok, exc_info=True)
@@ -143,7 +151,7 @@ def _apply_user_spread(quotes: list[dict], meta: dict[str, Any] | None) -> list[
             continue
         pips = float(spread_cfg.get("pips") or 0)
         ltp = float(q.get("ltp") or 0)
-        if pips <= 0 or ltp <= 0:
+        if pips <= 0 or ltp <= 0 or spread_cfg.get("hidden"):
             out.append(q)
             continue
         half = pips / 2.0

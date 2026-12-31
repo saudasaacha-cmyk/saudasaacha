@@ -649,8 +649,16 @@ def _execution_scope_match(since: datetime, scope: list[Any] | None) -> dict[str
     return match
 
 
-# A fill carries BROKER SPREAD only when the matching engine actually applied
-# one: a MARKET fill that is not a bracket SL/TP fire. `_exact_close` in
+# Fills booked from 31-Dec carry `spread_applied`: the per-unit spread the
+# matching engine actually took. Prefer it over any inference — once
+# `spreadOnLimitClose` / `spreadHiddenFromFeed` can be toggled per segment,
+# order_type alone no longer says whether a spread was taken, and the settings
+# that governed a historical fill are long gone by the time a report runs.
+_HAS_RECORDED_SPREAD = {"$ne": [{"$ifNull": ["$spread_applied", None]}, None]}
+
+# Fallback for fills booked BEFORE that field existed. A fill carried BROKER
+# SPREAD only when the matching engine actually applied one: a MARKET fill
+# that is not a bracket SL/TP fire. `_exact_close` in
 # matching_engine deliberately forgoes the markup on SL_HIT / TP_HIT so the
 # user exits at exactly their trigger, so those fills' `markup` is the
 # trigger-vs-LTP gap, not revenue — 1.3 M of 3.5 M over 30 days when measured.
@@ -660,7 +668,7 @@ def _execution_scope_match(since: datetime, scope: list[Any] | None) -> dict[str
 # ponytail: an admin MANUAL entry (force_fill_price) books off-LTP too and has
 # no persisted flag to spot it; measured at 0 fills in 30 days, so it is left
 # in. Stamp a flag on Trade if operators start using it in volume.
-_SPREAD_FILL_EXPR = {
+_INFERRED_SPREAD_FILL = {
     "$and": [
         # No recorded markup means nothing was measured, not a zero spread.
         {"$ne": [{"$ifNull": ["$markup", None]}, None]},
@@ -678,6 +686,29 @@ _SPREAD_FILL_EXPR = {
     ]
 }
 
+# True when this fill took a spread, from the record where there is one and
+# from the inference otherwise.
+_IS_SPREAD_FILL = {
+    "$cond": [_HAS_RECORDED_SPREAD, {"$gt": [{"$toDouble": "$spread_applied"}, 0]}, _INFERRED_SPREAD_FILL]
+}
+
+# Per-unit spread taken. `spread_applied` is already absolute; `markup` is
+# signed (BUY books above the market, SELL below) and both are earnings, so
+# the fallback takes its absolute value.
+_SPREAD_PER_UNIT = {
+    "$cond": [
+        _HAS_RECORDED_SPREAD,
+        {"$abs": {"$toDouble": "$spread_applied"}},
+        {
+            "$cond": [
+                _INFERRED_SPREAD_FILL,
+                {"$abs": {"$toDouble": {"$ifNull": ["$markup", 0]}}},
+                0,
+            ]
+        },
+    ]
+}
+
 
 @router.get("/slippage")
 async def slippage_report(
@@ -689,11 +720,15 @@ async def slippage_report(
 ) -> APIResponse[Any]:
     """Broker spread earned, and where fills landed against the quoted price.
 
-    `spread_value` is the revenue side: the half-spread this platform added to
-    a fill, as money. It is summed on the ABSOLUTE markup because the sign only
-    says which side was taken — a BUY books at LTP+half (markup positive) and a
-    SELL at LTP-half (markup negative), and BOTH are earnings. Summing the
-    signed value let the two cancel and could report a negative month.
+    `spread_value` is the revenue side: the spread this platform took on a
+    fill, as money. Fills booked from 31-Dec carry it directly on
+    `Trade.spread_applied`, which covers every path that takes a spread -
+    MARKET fills, and closing LIMIT / SL-M fills on a segment with
+    `spreadOnLimitClose` on. Older fills fall back to the absolute `markup`
+    on MARKET non-bracket fills, because the sign only says which side was
+    taken: a BUY books above the market and a SELL below, and BOTH are
+    earnings. Summing the signed value let the two cancel and could report a
+    negative month.
 
     Slippage is signed from the CLIENT's side: positive means they got a worse
     price than their screen quoted (paid more buying, received less selling).
@@ -711,7 +746,11 @@ async def slippage_report(
         return APIResponse(data={"rows": [], "totals": {}, "days": days, "group_by": group_by})
     # Either number is worth a row: a spread-bearing fill need not have
     # recorded an expected_price, and vice versa.
-    match["$or"] = [{"markup": {"$ne": None}}, {"expected_price": {"$ne": None}}]
+    match["$or"] = [
+        {"spread_applied": {"$ne": None}},
+        {"markup": {"$ne": None}},
+        {"expected_price": {"$ne": None}},
+    ]
 
     if group_by == "symbol":
         key: Any = "$instrument.symbol"
@@ -747,7 +786,7 @@ async def slippage_report(
                     "key": key,
                     "quantity": 1,
                     "has_expected": {"$ne": [{"$ifNull": ["$expected_price", None]}, None]},
-                    "is_spread": _SPREAD_FILL_EXPR,
+                    "is_spread": _IS_SPREAD_FILL,
                     # Client-side sign: buying above / selling below the quoted
                     # price both count as slippage against the client. Null when
                     # no expected_price was recorded - $avg / $max / $min skip
@@ -764,15 +803,7 @@ async def slippage_report(
                             {"$cond": [{"$eq": ["$action", "BUY"]}, 1, -1]},
                         ]
                     },
-                    # Absolute: see the docstring - the sign is the side taken,
-                    # not the direction of the earning.
-                    "spread": {
-                        "$cond": [
-                            _SPREAD_FILL_EXPR,
-                            {"$abs": {"$toDouble": {"$ifNull": ["$markup", 0]}}},
-                            0,
-                        ]
-                    },
+                    "spread": _SPREAD_PER_UNIT,
                 }
             },
             {

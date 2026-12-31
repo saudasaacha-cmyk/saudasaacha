@@ -975,9 +975,11 @@ async def resolve_spread(segment_name: str, symbol: str | None) -> dict[str, Any
     seg = await NettingSegment.find_one(NettingSegment.name == seg_name)
     spread_type: str = "fixed"
     spread_pips: float = 0.0
+    spread_hidden: bool = False
     if seg is not None:
         spread_type = str(getattr(seg, "spreadType", "fixed") or "fixed")
         spread_pips = float(getattr(seg, "spreadPips", 0.0) or 0.0)
+        spread_hidden = bool(getattr(seg, "spreadHiddenFromFeed", False) or False)
 
     # Super-admin's platform-wide override sits above the seed default. The
     # admin Segment Settings page writes to `SuperAdminSegmentOverride` when
@@ -1000,6 +1002,9 @@ async def resolve_spread(segment_name: str, symbol: str | None) -> dict[str, Any
                     spread_type = str(sa_type)
                 if sa_pips is not None:
                     spread_pips = float(sa_pips)
+                sa_hidden = getattr(sa_over, "spreadHiddenFromFeed", None)
+                if sa_hidden is not None:
+                    spread_hidden = bool(sa_hidden)
     except Exception:
         # Super-admin lookup is best-effort — a missing tier override is
         # always safe to fall back to the base seg row.
@@ -1050,8 +1055,18 @@ async def resolve_spread(segment_name: str, symbol: str | None) -> dict[str, Any
                 spread_type = str(override_type)
             if override_pips is not None:
                 spread_pips = float(override_pips)
+            override_hidden = getattr(script, "spreadHiddenFromFeed", None)
+            if override_hidden is not None:
+                spread_hidden = bool(override_hidden)
 
-    payload = {"spread_type": spread_type, "spread_pips": spread_pips}
+    payload = {
+        "spread_type": spread_type,
+        "spread_pips": spread_pips,
+        # When True the feed overlay leaves bid/ask alone; the matching
+        # engine still marks the fill up, so the spread becomes invisible to
+        # the client instead of being given away.
+        "spread_hidden": spread_hidden,
+    }
     try:
         await cache_set(cache_key, payload, ttl_sec=SPREAD_CACHE_TTL)
     except Exception:
@@ -2422,6 +2437,12 @@ def _to_legacy_dict(
         "strike_far_percent": float(pick("strikeFarPercent", 0.0) or 0.0),
         "spread_type": str(pick("spreadType", "fixed")),
         "spread_pips": float(pick("spreadPips", 0.0) or 0.0),
+        # Display-side only: suppress the bid/ask widening, keep the fill
+        # markup. The engine ignores this one; the feed overlays read it.
+        "spread_hidden": bool(pick("spreadHiddenFromFeed", False) or False),
+        # Execution-side: also mark up a CLOSING parked order (LIMIT / SL-M),
+        # measured off the user's own limit price. Bracket SL/TP excluded.
+        "spread_on_limit_close": bool(pick("spreadOnLimitClose", False) or False),
         "swap_type": str(pick("swapType", "points")),
         "swap_long": float(pick("swapLong", 0.0) or 0.0),
         "swap_short": float(pick("swapShort", 0.0) or 0.0),

@@ -167,6 +167,42 @@ def choose_fill_price(
     return (live_side if live_side is not None else ltp), None
 
 
+def close_spread_price(
+    *,
+    fill_price: Decimal,
+    action: OrderAction,
+    spread_pips: Decimal,
+) -> tuple[Decimal, Decimal] | None:
+    """Price a CLOSING parked order (LIMIT / SL-M) after the broker spread.
+
+    Returns ``(adjusted_price, spread_taken)``, or ``None`` when no spread
+    applies — nothing configured, a non-positive price, or a result outside
+    the safety band.
+
+    The half-spread is measured off ``fill_price``, the price the USER typed,
+    never off the LTP. A parked order's whole point is that the user chose the
+    price; re-deriving from the tick is what produced "SL 260 set kiya, 255 par
+    laga". So a SELL close receives half a spread less than they asked and a
+    BUY close pays half a spread more, and the limit stays the reference.
+
+    Pure on purpose, like ``choose_fill_price`` above: the money decision is
+    the part worth testing, and it does not need a database to exercise.
+
+    Band guard mirrors the MARKET path: beyond 20 % of the price the spread is
+    treated as misconfigured (a fat-fingered 50000) and the fill left alone,
+    and a half-spread wider than the price itself must never flip it negative.
+    """
+    if spread_pips <= 0 or fill_price <= 0:
+        return None
+    half = spread_pips / Decimal(2)
+    adjusted = quantize_money(
+        fill_price + half if action == OrderAction.BUY else fill_price - half
+    )
+    if adjusted <= 0 or abs(adjusted - fill_price) > fill_price * Decimal("0.20"):
+        return None
+    return adjusted, abs(adjusted - fill_price)
+
+
 async def execute_market_order(
     order: Order,
     *,
@@ -371,6 +407,11 @@ async def execute_market_order(
     # though the broker forgoes its half-spread markup on these closes. Stop-
     # out / manual / ordinary market fills are unaffected and still get spread.
     _exact_close = str(getattr(order, "close_reason", "") or "") in ("SL_HIT", "TP_HIT")
+    # Per-unit spread this fill actually paid, as a positive number. Stays
+    # None when no spread path ran, which is NOT the same as zero — the
+    # reports tell "no spread was applicable" from "spread was configured at
+    # zero" by exactly this difference.
+    spread_taken: Decimal | None = None
     if (
         order.order_type == OrderType.MARKET
         and not (force_fill_price is not None and force_fill_price > 0)
@@ -402,6 +443,9 @@ async def execute_market_order(
             # GOLD ₹1.38 cr phantom profit happened. Beyond 20 % of LTP,
             # treat the spread as misconfigured and leave the fill untouched.
             if spread_side > 0 and abs(spread_side - raw_ltp) <= raw_ltp * Decimal("0.20"):
+                # Record the real distance moved, not `half` — floating mode
+                # can land on the live ask/bid instead.
+                spread_taken = abs(spread_side - raw_ltp)
                 fill_price = spread_side
                 ltp = fill_price  # keep charges / notional / trade row in sync
             else:
@@ -439,6 +483,51 @@ async def execute_market_order(
             is_closing = True
         elif cur_qty < 0 and order.action == OrderAction.BUY:
             is_closing = True
+
+    # ── Spread on a CLOSING parked order (LIMIT / SL-M) ──────────────
+    # Opt-in per segment via `spreadOnLimitClose`. A parked order normally
+    # books at the user's own price and the broker takes nothing; this lets
+    # the close leg carry the spread while the OPEN leg still books exactly
+    # where the user asked.
+    #
+    # Measured off `fill_price` — the user's LIMIT / trigger — and never off
+    # the LTP. Re-deriving from the LTP is what produced "SL 260 set kiya,
+    # 255 par laga": a parked order's whole point is that the user chose the
+    # price, so the spread moves them half a spread from THAT, not to
+    # wherever the tick happened to be when the poller fired.
+    #
+    # Bracket SL/TP fires are excluded by `_exact_close` for the same reason
+    # the MARKET block excludes them — operator decision, 2026-06-23: those
+    # exit at exactly the trigger the user set, spread forgone.
+    if (
+        is_closing
+        and order.order_type != OrderType.MARKET
+        and not _exact_close
+        and not (force_fill_price is not None and force_fill_price > 0)
+    ):
+        _close_settings = netting_resolved.get("settings", {}) if netting_resolved else {}
+        if _close_settings.get("spread_on_limit_close"):
+            try:
+                _close_pips = to_decimal(_close_settings.get("spread_pips") or 0)
+            except Exception:  # noqa: BLE001
+                _close_pips = Decimal(0)
+            _priced = close_spread_price(
+                fill_price=fill_price,
+                action=order.action,
+                spread_pips=_close_pips,
+            )
+            if _priced is not None:
+                fill_price, spread_taken = _priced
+                ltp = fill_price  # keep charges / notional / trade row in sync
+            elif _close_pips > 0:
+                logger.warning(
+                    "matching_engine_limit_close_spread_skipped",
+                    extra={
+                        "order_id": str(order.id),
+                        "limit_price": str(fill_price),
+                        "spread_pips": str(_close_pips),
+                    },
+                )
 
     charge_on = (
         netting_resolved.get("settings", {}).get("charge_on")
@@ -531,6 +620,7 @@ async def execute_market_order(
         bid_at_fill=_money(bid),
         ask_at_fill=_money(ask),
         markup=_money(snapshot["markup"]),
+        spread_applied=_money(spread_taken),
         tick_age_ms=snapshot["tick_age_ms"],
         fill_latency_ms=snapshot["fill_latency_ms"],
     )

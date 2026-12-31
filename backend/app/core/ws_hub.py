@@ -359,7 +359,9 @@ class MarketTickHub(_BaseHub):
         if not spread_cfg:
             return default_frame
         pips = float(spread_cfg.get("pips") or 0)
-        if pips <= 0:
+        if pips <= 0 or spread_cfg.get("hidden"):
+            # Hidden spread: publish the book untouched and let the matching
+            # engine take the markup off the LTP instead.
             return default_frame
         ltp = float(payload.get("ltp") or 0)
         if ltp <= 0:

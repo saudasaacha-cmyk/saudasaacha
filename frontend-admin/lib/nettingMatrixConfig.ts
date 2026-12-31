@@ -197,6 +197,33 @@ export const CATEGORY_FIELDS: Record<string, FieldDef[]> = {
     },
     { key: "spreadPips", label: "Spread (pips)", type: "number" },
     {
+      // Display and execution are separate code paths: the feed overlay only
+      // moves bid/ask and never the LTP, and the matching engine marks the
+      // fill up off that same untouched LTP. Turning this on suppresses the
+      // display half, so the client sees the real book and still fills at
+      // the spread price.
+      key: "spreadHiddenFromFeed",
+      label: "Hide spread from BID/ASK",
+      type: "select",
+      options: [
+        { v: false, l: "No - show spread in BID/ASK" },
+        { v: true, l: "Yes - show real BID/ASK, fill at spread" },
+      ],
+    },
+    {
+      // Parked orders book at the user's own price and normally hand the
+      // broker nothing. This takes the spread on the CLOSE leg only,
+      // measured off the user's limit. Bracket SL/TP exits are never
+      // included - those still fire at exactly the trigger that was set.
+      key: "spreadOnLimitClose",
+      label: "Spread on LIMIT close",
+      type: "select",
+      options: [
+        { v: false, l: "No - limit close takes no spread" },
+        { v: true, l: "Yes - spread off the client's limit price" },
+      ],
+    },
+    {
       key: "swapType",
       label: "Swap Type",
       type: "select",

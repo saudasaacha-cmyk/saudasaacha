@@ -211,6 +211,19 @@ class NettingFieldsBase(BaseModel):
     # Spread
     spreadType: Literal["fixed", "floating"] | None = None
     spreadPips: float | None = None
+    # Show the REAL exchange bid/ask on the feed while still filling at the
+    # spread price. Display and execution are already independent — the feed
+    # overlay only moves bid/ask and never touches LTP, and the matching
+    # engine marks up from LTP — so this just suppresses the display half.
+    # The client sees an untouched book and the markup is invisible to them.
+    # NULL = inherit.
+    spreadHiddenFromFeed: bool | None = None
+    # Take the spread on a CLOSING parked order (LIMIT / SL-M) too. The open
+    # leg still books at the user's own price. Measured off the user's limit
+    # price, not the LTP, so their limit stays the reference. Bracket SL/TP
+    # fires are NEVER included — those exit at exactly the trigger the user
+    # set (operator decision, 2026-06-23). NULL = inherit.
+    spreadOnLimitClose: bool | None = None
     swapType: Literal["points", "percentage"] | None = None
     swapLong: float | None = None
     swapShort: float | None = None
@@ -302,6 +315,10 @@ class NettingFieldsRequired(BaseModel):
     # Spread
     spreadType: Literal["fixed", "floating"] = "fixed"
     spreadPips: float = 0.0
+    # Both default OFF so every existing segment keeps today's behaviour:
+    # the spread is visible in bid/ask, and parked orders take none.
+    spreadHiddenFromFeed: bool = False
+    spreadOnLimitClose: bool = False
     swapType: Literal["points", "percentage"] = "points"
     swapLong: float = 0.0
     swapShort: float = 0.0
