@@ -126,6 +126,21 @@ if [ "$backend_changed" = "1" ]; then
     echo "  reloading saudasaacha-backend.service (rolling, code-only)…"
     sudo systemctl reload saudasaacha-backend || sudo systemctl restart saudasaacha-backend
   fi
+
+  # The dedicated feed processes run the SAME app from the SAME checkout, so a
+  # backend change applies to them too — and they are plain uvicorn, which has
+  # no graceful reload, so SIGHUP would not re-import anything. Restart them
+  # whether the change was code-only or deps. Skipped silently on a box that
+  # has not been split (dev, or before the units are installed), where the
+  # feed still rides a gunicorn worker and the reload above already covered it.
+  # Order matters: main before global, so the leader:feed handover settles
+  # before the crypto feed reconnects upstream.
+  for unit in saudasaacha-feed-main saudasaacha-feed-global; do
+    if systemctl list-unit-files "$unit.service" --no-legend 2>/dev/null | grep -q .; then
+      echo "  restarting $unit.service…"
+      sudo systemctl restart "$unit"
+    fi
+  done
 fi
 
 # ── 3) Frontend user ───────────────────────────────────────────────

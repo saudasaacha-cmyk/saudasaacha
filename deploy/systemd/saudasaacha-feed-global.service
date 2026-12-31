@@ -1,0 +1,45 @@
+# ─────────────────────────────────────────────────────────────────────
+#  RIZING BULL dedicated FEED process — group: global
+#
+#  WHY this exists: the feed leader is ONE asyncio event loop = ONE core.
+#  Run inside the gunicorn HTTP service it shared a worker with request
+#  load AND overlaid every subscribed token on that one loop — measured
+#  5.1 tick passes/sec against a configured 10/sec, while Binance's book
+#  arrives at ~55/sec. Splitting by upstream puts Zerodha and the
+#  crypto/forex feeds on separate cores so neither waits on the other.
+#
+#  No external traffic reaches this port: nginx does not proxy to it. It
+#  binds one only because the feed rides the FastAPI app's lifespan.
+#  RUN_FEED_LOOP must be false on saudasaacha-backend.service, or an HTTP
+#  worker still wins leader:feed and this process idles as a standby.
+#
+#  Seeding is left to the HTTP service — three processes racing the same
+#  idempotent seed only delays the feed's start.
+# ─────────────────────────────────────────────────────────────────────
+[Unit]
+Description=RIZING BULL feed — Binance / Infoway / MetaAPI
+After=network.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sauda
+Group=sauda
+WorkingDirectory=/opt/saudasaacha/backend
+LimitNOFILE=65535
+EnvironmentFile=/opt/saudasaacha/backend/.env
+# AFTER EnvironmentFile so these win over any value in .env.
+Environment=RUN_FEED_LOOP=true
+Environment=FEED_GROUP=global
+Environment=RUN_SEED_ON_STARTUP=false
+ExecStart=/opt/saudasaacha/backend/.venv/bin/uvicorn app.main:app \
+    --host 127.0.0.1 \
+    --port 8002 \
+    --no-access-log
+Restart=always
+RestartSec=3
+TimeoutStopSec=35
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

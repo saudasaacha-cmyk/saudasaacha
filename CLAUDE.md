@@ -118,6 +118,26 @@ These are long-running asyncio tasks held on `app._*_task`. They must start and 
 
 Without `risk_enforcer_loop`, the Risk Management settings on the admin page do nothing automatically.
 
+**In production these do NOT run inside the HTTP service.** The feed leader is
+one asyncio loop = one core, and sharing a gunicorn worker with request load
+meant `_overlay_pass` dropped ~96% of its tokens at the 2.5 s deadline
+(`market_tick_pass_deadline late=856 of=890`). Prod therefore runs
+`saudasaacha-backend` with `RUN_FEED_LOOP=false` plus two dedicated units,
+`saudasaacha-feed-main` (`FEED_GROUP=main`, Zerodha, :8001) and
+`saudasaacha-feed-global` (`FEED_GROUP=global`, Binance/Infoway/MetaAPI,
+:8002) — templates in [deploy/systemd/](deploy/systemd/). Consequences:
+
+- `deploy.sh` must restart both feed units; they are plain uvicorn, so a
+  SIGHUP reload re-imports nothing and would leave them on the old code.
+- A dev box keeps the default `FEED_GROUP=all` / `RUN_FEED_LOOP=true`, where
+  the feed still rides a gunicorn worker. Don't assume the split exists.
+- `_risk_shard_admit` hard-excludes any process holding a feed lock, so risk
+  shards stay on the HTTP workers. `RISK_SHARDS` is still capped by
+  `WEB_CONCURRENCY`, not by the total process count.
+- Tokens the catalogue subscribed (not ones anybody is watching) ride a
+  1-in-`_COLD_EVERY` rotation; a viewer's request promotes one immediately.
+  `subscribed=788 cold=782` is normal, not a stuck feed.
+
 ### Two-token auth
 
 User JWT and admin JWT are **separate audiences** with separate login endpoints ([backend/app/core/dependencies.py](backend/app/core/dependencies.py)). Admin requests must satisfy **all**: valid JWT with admin role + `X-Admin-Api-Key` header + IP in `ADMIN_IP_WHITELIST` (when set) + 2FA. Tokens carry role inside the JWT but the user is always re-fetched from DB per request, so blocking an account takes effect immediately.
