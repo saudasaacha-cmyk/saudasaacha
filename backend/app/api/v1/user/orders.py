@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from beanie import PydanticObjectId
 from fastapi import APIRouter, HTTPException, Query, Request
 
@@ -12,6 +14,8 @@ from app.models.order import Order, OrderStatus, order_reason_code
 from app.schemas.common import APIResponse
 from app.schemas.trading import ModifyOrderRequest, OrderOut, PlaceOrderRequest
 from app.services import audit_service, order_service
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/orders", tags=["user-orders"])
 

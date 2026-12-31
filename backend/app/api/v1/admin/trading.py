@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 logger = logging.getLogger(__name__)
