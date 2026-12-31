@@ -238,6 +238,13 @@ async def get_effective_for_instrument(
         # execution markup in matching_engine.execute_market_order.
         "spread_pips": s.get("spread_pips"),
         "spread_type": s.get("spread_type"),
+        # When True the panel must show the RAW feed bid/ask and NOT re-derive
+        # from the mid. The markup still happens server-side at fill time —
+        # that is the whole point of the setting. Without this field the panel
+        # kept widening and the spread stayed visible however the segment was
+        # configured: the fourth display surface, and the easiest to miss
+        # because it never reads the feed's bid/ask at all.
+        "spread_hidden": s.get("spread_hidden"),
         # ── Daily price band (upper / lower circuit) ─────────────────
         # Piggy-backed on this call — the order ticket already fetches it
         # per instrument, so the band costs no extra round-trip. Either

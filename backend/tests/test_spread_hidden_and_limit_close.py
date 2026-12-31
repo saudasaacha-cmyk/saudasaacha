@@ -20,6 +20,7 @@ import pytest
 from app.models._base import OrderAction
 from app.models.netting import NettingFieldsBase, NettingFieldsRequired
 from app.services.matching_engine import close_spread_price
+from app.utils.spread import apply_display_spread
 
 
 # ── Defaults: nothing changes until an operator opts in ───────────────
@@ -160,21 +161,174 @@ def test_hidden_flag_does_not_reach_the_execution_path():
     assert "spread_hidden" not in inspect.getsource(matching_engine)
 
 
+# ── Every surface that shows a price routes through ONE helper ────────
 @pytest.mark.parametrize(
     "module,symbol",
     [
-        ("app.services.market_data_service", "_apply_admin_spread"),
-        ("app.api.ws.market_ws", "_apply_user_spread"),
+        # The three server-side paths that widen a quote for display.
         ("app.core.ws_hub", "MarketTickHub"),
+        ("app.api.ws.market_ws", "_apply_user_spread"),
+        ("app.api.v1.user.instruments", "quotes_batch"),
     ],
 )
-def test_every_display_overlay_honours_the_hidden_flag(module, symbol):
-    """Three separate code paths widen bid/ask — the global feed overlay, the
-    per-user snapshot/pump frames, and the per-user hub frames. A flag that
-    only reaches two of them leaks the spread on whichever frames the client
-    happens to receive."""
+def test_every_display_surface_uses_the_shared_helper(module, symbol):
+    """`spreadHiddenFromFeed` shipped honouring the feed overlays and NOT the
+    order panel, so the panel kept showing the spread while the instruments
+    list showed the real book — the two disagreed about one instrument on one
+    screen. The arithmetic now lives in `app.utils.spread`; a surface that
+    re-implements it is a surface that will drift again."""
     import importlib
     import inspect
 
     src = inspect.getsource(getattr(importlib.import_module(module), symbol))
-    assert "hidden" in src
+    assert "apply_display_spread" in src
+    # The giveaway of a re-implementation.
+    assert "/ 2.0" not in src, "re-derives the half-spread instead of delegating"
+
+
+def test_the_global_feed_overlay_honours_the_flag():
+    """`_apply_admin_spread` is the platform tier and resolves its own config,
+    so it does not take a cfg dict — but it must still bail on hidden."""
+    import inspect
+
+    from app.services.market_data_service import _apply_admin_spread
+
+    assert 'cfg.get("spread_hidden")' in inspect.getsource(_apply_admin_spread)
+
+
+def test_the_order_panel_is_told_the_flag():
+    """The panel never reads the feed's bid/ask — it rebuilds them from the
+    mid — so the flag is useless there unless the API sends it."""
+    import inspect
+
+    from app.api.v1.user import segment_settings
+
+    assert '"spread_hidden"' in inspect.getsource(segment_settings)
+
+
+# ── apply_display_spread: the arithmetic itself ───────────────────────
+def _quote(ltp=100.0, bid=99.99, ask=100.01):
+    return {"ltp": ltp, "bid": bid, "ask": ask}
+
+
+def test_fixed_mode_ignores_the_exchange_book():
+    out = apply_display_spread(_quote(), {"pips": 10, "type": "fixed"})
+    assert (out["bid"], out["ask"]) == (95.0, 105.0)
+
+
+def test_hidden_publishes_the_book_untouched():
+    q = _quote()
+    out = apply_display_spread(q, {"pips": 10, "type": "fixed", "hidden": True})
+    assert out is q, "hidden must return the SAME object, not a widened copy"
+    assert (out["bid"], out["ask"]) == (99.99, 100.01)
+
+
+def test_floating_keeps_a_book_already_wider_than_the_minimum():
+    q = _quote(bid=90.0, ask=110.0)  # live spread 20 > 10
+    assert apply_display_spread(q, {"pips": 10, "type": "floating"}) is q
+
+
+def test_floating_widens_a_tighter_book_to_the_minimum():
+    out = apply_display_spread(_quote(), {"pips": 10, "type": "floating"})
+    assert (out["bid"], out["ask"]) == (95.0, 105.0)
+
+
+@pytest.mark.parametrize(
+    "cfg", [None, {}, {"pips": 0}, {"pips": -5}, {"pips": "abc"}]
+)
+def test_nothing_configured_is_not_an_error(cfg):
+    q = _quote()
+    assert apply_display_spread(q, cfg) is q
+
+
+def test_a_dead_feed_is_left_alone():
+    """ltp 0 means the feed is down. Deriving a book from it would publish a
+    bid of -5."""
+    q = {"ltp": 0, "bid": 0, "ask": 0}
+    assert apply_display_spread(q, {"pips": 10, "type": "fixed"}) is q
+
+
+def test_the_helper_never_mutates_its_input():
+    q = _quote()
+    apply_display_spread(q, {"pips": 10, "type": "fixed"})
+    assert (q["bid"], q["ask"]) == (99.99, 100.01)
+
+
+def test_the_ltp_is_never_touched():
+    """The engine marks up off the LTP. If display math moved it, the markup
+    would compound on every tick."""
+    out = apply_display_spread(_quote(), {"pips": 10, "type": "fixed"})
+    assert out["ltp"] == 100.0
+
+
+# ── Sockets pick up an admin change without reconnecting ──────────────
+def test_a_settings_save_bumps_the_revision_sockets_watch():
+    import inspect
+
+    from app.services import netting_service
+
+    src = inspect.getsource(netting_service._wipe_eff_cache_debounced)
+    assert "bump_spread_revision" in src
+
+
+def test_the_pump_rebuilds_the_map_on_a_new_revision():
+    import inspect
+
+    from app.api.ws import market_ws
+
+    src = inspect.getsource(market_ws.market_ws)
+    assert "spread_revision" in src
+    assert "_refresh_spread_meta" in src
+
+
+def test_the_refresh_swaps_a_finished_map_rather_than_clearing_in_place():
+    """Clearing `token_spread` before re-resolving would publish a few hundred
+    milliseconds of un-spread quotes on every save."""
+    import inspect
+
+    from app.api.ws.market_ws import _refresh_spread_meta
+
+    src = inspect.getsource(_refresh_spread_meta)
+    assert ".clear()" not in src
+    assert 'meta["token_spread"] = fresh["token_spread"]' in src
+
+
+def test_a_redis_blip_does_not_stampede_every_socket():
+    """`spread_revision` returns None when Redis is unreachable, and the pump
+    must read that as "unchanged" — otherwise every open socket re-resolves
+    every token the moment Redis hiccups."""
+    import inspect
+
+    from app.api.ws import market_ws
+
+    assert "rev is not None and rev != seen_revision" in inspect.getsource(
+        market_ws.market_ws
+    )
+
+
+def test_every_cache_invalidator_bumps_the_revision():
+    """The segment-tier save bumped and the three pool-tier ones did not, so an
+    admin editing their OWN pool — which is how a broker actually sets a
+    spread — changed nothing on any open socket. Guard the whole class, not
+    the one that was broken: a fourth invalidator added later must either
+    delegate or bump."""
+    import inspect
+
+    from app.services import netting_service
+
+    # Only the ones that touch a spread / netting cache. The risk-settings
+    # wipe has nothing to do with bid/ask.
+    invalidators = [
+        (name, fn)
+        for name, fn in vars(netting_service).items()
+        if name.startswith(("_invalidate_", "_wipe_"))
+        and callable(fn)
+        and ('"spread:*"' in inspect.getsource(fn) or '"netting_eff:*"' in inspect.getsource(fn)
+             or "_wipe_pool_caches()" in inspect.getsource(fn))
+    ]
+    assert len(invalidators) >= 4, "expected the pool + segment invalidators"
+    for name, fn in invalidators:
+        src = inspect.getsource(fn)
+        assert "bump_spread_revision" in src or "_wipe_pool_caches" in src, (
+            f"{name} wipes caches but leaves open sockets on a stale spread map"
+        )

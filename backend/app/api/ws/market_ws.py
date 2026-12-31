@@ -32,6 +32,7 @@ from app.core.ws_limiter import acquire as ws_limit_acquire
 from app.core.ws_limiter import client_ip as ws_client_ip
 from app.core.ws_limiter import release as ws_limit_release
 from app.services import market_data_service
+from app.utils.spread import apply_display_spread
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -97,10 +98,7 @@ async def _register_token_segment(tok: str, meta: dict[str, Any]) -> None:
     try:
         seg_info = await market_data_service.get_segment_for_token(tok)
         if seg_info:
-            from app.services.netting_service import (
-                get_effective_settings,
-                resolve_admin_row,
-            )
+            from app.services.netting_service import resolve_admin_row
             seg_type, _sym = seg_info
             admin_row = resolve_admin_row(seg_type, _sym)
             meta.setdefault("token_segments", {})[tok] = admin_row
@@ -108,29 +106,30 @@ async def _register_token_segment(tok: str, meta: dict[str, Any]) -> None:
             # cascade (user-script > user-segment > broker > admin > global-
             # script > base), so per-script overrides show per-symbol. Cached
             # in netting_eff → runs ~once per token, not per tick.
-            uid = meta.get("user_id")
-            if uid and _sym:
-                try:
-                    eff = await get_effective_settings(uid, seg_type, symbol=_sym)
-                    s = (eff or {}).get("settings", {})
-                    pips = float(s.get("spread_pips") or 0)
-                    if pips > 0:
-                        meta.setdefault("token_spread", {})[tok] = {
-                            "pips": pips,
-                            "type": str(s.get("spread_type") or "fixed"),
-                            # Suppress THIS user's personal widening. Note the
-                            # shared broadcast is already overlaid upstream by
-                            # resolve_spread's platform tier, which no per-user
-                            # frame can undo (the untouched book is deliberately
-                            # not published to clients). So a pool-level hidden
-                            # flag hides the pool's own markup; hiding the
-                            # platform's needs the flag set at segment level.
-                            "hidden": bool(s.get("spread_hidden")),
-                        }
-                except Exception:
-                    logger.debug("token_spread_resolve_failed token=%s", tok, exc_info=True)
+            cfg = await market_data_service.user_spread_cfg(meta.get("user_id"), tok)
+            if cfg:
+                meta.setdefault("token_spread", {})[tok] = cfg
     except Exception:
         logger.debug("token_segment_lookup_failed token=%s", tok, exc_info=True)
+
+
+async def _refresh_spread_meta(meta: dict[str, Any], tokens: set[str]) -> None:
+    """Re-resolve this socket's spread map after an admin saved.
+
+    Builds the replacement map FIRST and swaps it in with no await between the
+    two assignments, so no frame is ever served against a half-filled map —
+    clearing in place would have published a few hundred milliseconds of
+    un-spread quotes on every settings save.
+    """
+    fresh: dict[str, Any] = {
+        "user_id": meta.get("user_id"),
+        "token_spread": {},
+        "token_segments": {},
+    }
+    for tok in list(tokens):
+        await _register_token_segment(tok, fresh)
+    meta["token_spread"] = fresh["token_spread"]
+    meta["token_segments"] = fresh["token_segments"]
 
 
 def _apply_user_spread(quotes: list[dict], meta: dict[str, Any] | None) -> list[dict]:
@@ -142,35 +141,10 @@ def _apply_user_spread(quotes: list[dict], meta: dict[str, Any] | None) -> list[
     token_spread = meta.get("token_spread") or {}
     if not token_spread:
         return quotes
-    out: list[dict] = []
-    for q in quotes:
-        tok = str(q.get("token", ""))
-        spread_cfg = token_spread.get(tok)
-        if not spread_cfg:
-            out.append(q)
-            continue
-        pips = float(spread_cfg.get("pips") or 0)
-        ltp = float(q.get("ltp") or 0)
-        if pips <= 0 or ltp <= 0 or spread_cfg.get("hidden"):
-            out.append(q)
-            continue
-        half = pips / 2.0
-        mode = str(spread_cfg.get("type") or "fixed").lower()
-        tick = dict(q)
-        if mode == "fixed":
-            tick["bid"] = round(ltp - half, 8)
-            tick["ask"] = round(ltp + half, 8)
-        else:
-            live_bid = float(q.get("bid") or 0)
-            live_ask = float(q.get("ask") or 0)
-            live_spread = (
-                (live_ask - live_bid) if (live_bid > 0 and live_ask > 0) else 0.0
-            )
-            if live_spread < pips:
-                tick["bid"] = round(ltp - half, 8)
-                tick["ask"] = round(ltp + half, 8)
-        out.append(tick)
-    return out
+    return [
+        apply_display_spread(q, token_spread.get(str(q.get("token", ""))))
+        for q in quotes
+    ]
 
 
 # ── WebSocket endpoint ──────────────────────────────────────────────────
@@ -231,11 +205,24 @@ async def market_ws(
         # gets dropped (Redis reconnect, pool exhaustion, etc.) — the
         # client's stored LTP never drifts more than 5 s from reality
         # even in worst case.
+        #
+        # It also watches the spread revision. A socket resolves its
+        # per-token spread ONCE, at subscribe time, so before this an admin's
+        # change only reached users who happened to reconnect: the operator
+        # would flip a setting, see nothing move, and flip it back.
+        from app.services.netting_service import spread_revision
+
+        seen_revision = await spread_revision()
         try:
             while True:
                 await asyncio.sleep(5)
                 if not is_connected(ws):
                     return
+                if meta is not None:
+                    rev = await spread_revision()
+                    if rev is not None and rev != seen_revision:
+                        seen_revision = rev
+                        await _refresh_spread_meta(meta, subscribed)
                 if not subscribed:
                     continue
                 tokens_now = list(subscribed)

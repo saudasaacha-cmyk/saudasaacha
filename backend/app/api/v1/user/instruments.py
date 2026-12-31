@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import logging
 import re
 from datetime import date as _date
@@ -806,8 +808,26 @@ async def get_quote(token: str, user: CurrentUser):
 
 @router.get("/quotes/batch", response_model=APIResponse[list[QuoteOut]])
 async def quotes_batch(user: CurrentUser, tokens: str = Query(description="comma-separated tokens")):
+    """Seed quotes for the instruments panel's FIRST paint.
+
+    Carries this user's own spread, like the WS frames that replace it a tick
+    later. Without that the panel painted the raw book and the first tick then
+    overwrote it with the spread one — a visible flicker, and with
+    `spreadHiddenFromFeed` the two surfaces flatly disagreed about the same
+    instrument.
+    """
     tlist = [t.strip() for t in tokens.split(",") if t.strip()]
-    return APIResponse(data=await market_data_service.get_quotes(tlist))
+    quotes = await market_data_service.get_quotes(tlist)
+    cfgs = await asyncio.gather(
+        *(market_data_service.user_spread_cfg(str(user.id), t) for t in tlist)
+    )
+    by_token = dict(zip(tlist, cfgs))
+    return APIResponse(
+        data=[
+            apply_display_spread(q, by_token.get(str(q.get("token", ""))))
+            for q in quotes
+        ]
+    )
 
 
 # Zerodha-style interval strings → Binance kline intervals. Binance accepts

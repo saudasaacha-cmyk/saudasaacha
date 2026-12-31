@@ -36,6 +36,7 @@ from typing import Any
 from fastapi import WebSocket
 
 from app.core.redis_client import pubsub
+from app.utils.spread import apply_display_spread
 
 # ``safe_send_text`` is imported lazily inside ``_BaseHub._listen_loop``
 # because eager import would close a circular reference via
@@ -358,29 +359,11 @@ class MarketTickHub(_BaseHub):
         spread_cfg = token_spread.get(token)
         if not spread_cfg:
             return default_frame
-        pips = float(spread_cfg.get("pips") or 0)
-        if pips <= 0 or spread_cfg.get("hidden"):
-            # Hidden spread: publish the book untouched and let the matching
-            # engine take the markup off the LTP instead.
+        tick = apply_display_spread(payload, spread_cfg)
+        if tick is payload:
+            # Nothing to adjust (hidden, unconfigured, or a wide-enough live
+            # book) — reuse the shared frame instead of re-serialising it.
             return default_frame
-        ltp = float(payload.get("ltp") or 0)
-        if ltp <= 0:
-            return default_frame
-        half = pips / 2.0
-        mode = str(spread_cfg.get("type") or "fixed").lower()
-        tick = dict(payload)
-        if mode == "fixed":
-            tick["bid"] = round(ltp - half, 8)
-            tick["ask"] = round(ltp + half, 8)
-        else:
-            live_bid = float(payload.get("bid") or 0)
-            live_ask = float(payload.get("ask") or 0)
-            live_spread = (
-                (live_ask - live_bid) if (live_bid > 0 and live_ask > 0) else 0.0
-            )
-            if live_spread < pips:
-                tick["bid"] = round(ltp - half, 8)
-                tick["ask"] = round(ltp + half, 8)
         return json.dumps({"type": "tick", "payload": [tick]}, default=str)
 
 

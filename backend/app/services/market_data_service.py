@@ -667,6 +667,59 @@ async def get_segment_for_token(token: str) -> tuple[str, str] | None:
     return await _segment_for_token(token)
 
 
+async def user_spread_cfg(
+    user_id: str | None, token: str
+) -> dict[str, Any] | None:
+    """THIS user's display spread for THIS token, shaped for
+    ``apply_display_spread``.
+
+    Walks the full cascade (user-script > user-segment > broker > sub-admin >
+    super-admin > base) via `get_effective_settings`, so a per-script override
+    shows per-symbol instead of one segment-wide number for every instrument.
+    Redis-cached upstream under `netting_eff`, so this is a cache read on the
+    hot path, not a Mongo round-trip.
+
+    Returns None for an anonymous caller, an unknown token, or a segment with
+    no spread configured.
+
+    One copy on purpose: the WS socket resolves this per subscribed token and
+    the REST seed the instruments panel renders FIRST resolves it per batch.
+    While the REST path had no per-user spread at all, that first paint showed
+    the raw book and the first WS tick then overwrote it — a visible flicker,
+    and the two surfaces disagreeing about the same instrument.
+    """
+    if not user_id:
+        return None
+    try:
+        seg_info = await get_segment_for_token(token)
+        if not seg_info:
+            return None
+        seg_type, symbol = seg_info
+        if not symbol:
+            return None
+        from app.services.netting_service import get_effective_settings
+
+        eff = await get_effective_settings(str(user_id), seg_type, symbol=symbol)
+        settings_ = (eff or {}).get("settings", {})
+        pips = float(settings_.get("spread_pips") or 0)
+        if pips <= 0:
+            return None
+        return {
+            "pips": pips,
+            "type": str(settings_.get("spread_type") or "fixed"),
+            # Suppress THIS user's personal widening. The shared broadcast is
+            # already overlaid upstream by resolve_spread's platform tier, and
+            # no per-user frame can undo that — the untouched book is
+            # deliberately never published to clients. So a pool-level hidden
+            # flag hides the POOL's markup; hiding the platform's needs the
+            # flag set at segment level.
+            "hidden": bool(settings_.get("spread_hidden")),
+        }
+    except Exception:  # noqa: BLE001 — a spread lookup must never break a quote
+        logger.debug("user_spread_cfg_failed token=%s", token, exc_info=True)
+        return None
+
+
 async def _apply_admin_spread(token: str, quote: dict[str, Any]) -> dict[str, Any]:
     """Final overlay: apply the admin-configured spread to the live quote.
 

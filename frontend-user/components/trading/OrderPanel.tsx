@@ -155,7 +155,17 @@ export function OrderPanel({ instrument, ltp, bid, ask, open, high, low, close, 
   //   Fixed    → bid = ltp − pips/2, ask = ltp + pips/2 (ignore exchange book)
   //   Floating → keep the live book, but widen to the minimum when tighter
   // spread_pips ≤ 0 (or no mid) → fall back to the raw feed bid/ask as before.
-  const spreadPips = Number(effSettings?.spread_pips ?? 0) || 0;
+  //
+  // `spread_hidden` turns the derivation OFF while leaving the spread itself
+  // in place: the panel shows the real exchange book and the fill is still
+  // marked up server-side. This panel is the one display surface that never
+  // reads the feed's bid/ask — it rebuilds them from the mid — so a flag
+  // honoured only in the feed overlays left the spread plainly visible here
+  // however the segment was configured.
+  const spreadHidden = Boolean(effSettings?.spread_hidden);
+  const spreadPips = spreadHidden
+    ? 0
+    : Number(effSettings?.spread_pips ?? 0) || 0;
   const spreadType = String(effSettings?.spread_type ?? "fixed").toLowerCase();
   const _rawBid = bid ?? 0;
   const _rawAsk = ask ?? 0;

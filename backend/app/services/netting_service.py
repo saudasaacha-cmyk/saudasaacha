@@ -111,6 +111,12 @@ async def _wipe_eff_cache_debounced() -> None:
     try:
         await cache_delete_pattern("netting_eff:*")
         await cache_delete_pattern(f"{_SPREAD_KEY_PREFIX}*")
+        # Bump a revision every open market socket can watch. Each socket
+        # resolves its per-token spread ONCE, at subscribe time, so without a
+        # signal an admin's change only reached a user who reconnected — the
+        # "setting badli par kuch nahi hua" report. One Redis INCR here, one
+        # GET per socket per 5 s heartbeat.
+        await bump_spread_revision()
         # Strike-far cache (option chain filter) lives under its own key
         # prefix; same wipe semantics so an admin edit shows up on the
         # next chain poll instead of waiting 30 s for the cache to expire.
@@ -764,11 +770,30 @@ SPREAD_CACHE_TTL = 30
 _SPREAD_KEY_PREFIX = "spread:"
 
 
-async def _wipe_spread_cache_debounced() -> None:
+SPREAD_REVISION_KEY = "spread:revision"
+
+
+async def bump_spread_revision() -> None:
+    """Mark every cached per-socket spread map as out of date."""
     try:
-        await cache_delete_pattern(f"{_SPREAD_KEY_PREFIX}*")
-    except Exception:
-        logger.warning("spread_cache_invalidation_failed_redis_down")
+        from app.core.redis_client import get_redis
+
+        await (await get_redis()).incr(SPREAD_REVISION_KEY)
+    except Exception:  # noqa: BLE001 — Redis down must not fail a save
+        logger.warning("spread_revision_bump_failed_redis_down")
+
+
+async def spread_revision() -> str | None:
+    """Current revision, or None when Redis is unreachable. A None reads as
+    "unchanged" at the call site, so a Redis blip can never stampede every
+    socket into re-resolving at once."""
+    try:
+        from app.core.redis_client import get_redis
+
+        val = await (await get_redis()).get(SPREAD_REVISION_KEY)
+        return None if val is None else str(val)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 async def inactive_admin_rows(
@@ -1697,18 +1722,28 @@ async def delete_sub_admin_segment_override(
     await _invalidate_pool_netting_cache(sid)
 
 
-async def _invalidate_pool_netting_cache(sub_admin_id: PydanticObjectId) -> None:
-    """Wipes the per-user `netting_eff:*` cache for all users (one SCAN),
-    plus spread + inactive_admin_rows caches. Previously iterated N users
-    and called cache_delete_pattern once per user — 106 SCAN operations
-    caused ~10 s save latency. A single broad wipe is safe: netting_eff
-    keys have a 30 s TTL and each user re-resolves their own slice on the
-    next request, so wiping all users costs nothing beyond a brief cache-
-    cold period."""
+async def _wipe_pool_caches() -> None:
+    """Every pool-tier save lands here: sub-admin, broker and super-admin had
+    byte-identical copies of this, which is how the spread revision reached
+    the segment-tier save and none of the pool ones — an admin flipped a
+    setting on their own pool and no open socket heard about it.
+
+    One SCAN per pattern. netting_eff keys carry a 30 s TTL and each user
+    re-resolves their own slice on the next request, so a broad wipe costs
+    only a brief cache-cold period; the old per-user loop cost ~10 s of save
+    latency at 100+ users.
+    """
     await cache_delete_pattern("netting_eff:*")
     await cache_delete_pattern("spread:*")
     await cache_delete_pattern("inactive_admin_rows")
     await cache_delete_pattern("inactive_admin_rows:*")
+    # Tell every open market socket its per-token spread map is stale.
+    await bump_spread_revision()
+
+
+async def _invalidate_pool_netting_cache(sub_admin_id: PydanticObjectId) -> None:
+    """See `_wipe_pool_caches`."""
+    await _wipe_pool_caches()
 
 
 # ── Super-admin segment defaults (super-admin's own pool) ────────────
@@ -1763,13 +1798,8 @@ async def delete_super_admin_segment_override(
 
 
 async def _invalidate_super_admin_pool_netting_cache() -> None:
-    """Wipes per-user netting cache for all users (one SCAN) plus spread
-    and inactive_admin_rows caches. Single broad wipe replaces the old
-    per-user SCAN loop that caused ~10 s save latency with 100+ users."""
-    await cache_delete_pattern("netting_eff:*")
-    await cache_delete_pattern("spread:*")
-    await cache_delete_pattern("inactive_admin_rows")
-    await cache_delete_pattern("inactive_admin_rows:*")
+    """See `_wipe_pool_caches`."""
+    await _wipe_pool_caches()
 
 
 # ── Broker segment defaults (broker's own pool) ──────────────────────
@@ -1822,13 +1852,8 @@ async def delete_broker_segment_override(
 
 
 async def _invalidate_broker_pool_netting_cache(broker_id: PydanticObjectId) -> None:
-    """Wipes per-user netting cache for all users (one SCAN) plus spread
-    and inactive_admin_rows caches. Single broad wipe replaces the old
-    per-user SCAN loop that caused ~10 s save latency with 100+ users."""
-    await cache_delete_pattern("netting_eff:*")
-    await cache_delete_pattern("spread:*")
-    await cache_delete_pattern("inactive_admin_rows")
-    await cache_delete_pattern("inactive_admin_rows:*")
+    """See `_wipe_pool_caches`."""
+    await _wipe_pool_caches()
 
 
 # ── Per-user segment overrides ────────────────────────────────────
